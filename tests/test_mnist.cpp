@@ -76,9 +76,39 @@ static void test_bad_files() {
     } catch (const std::runtime_error&) {}
 }
 
+static void test_shuffle() {
+    //5 one-pixel pictures; each pixel equals its answer, so we can see they stay paired
+    nnf::MnistData data{Tensor::from_vector({0, 1, 2, 3, 4}, {5, 1}), {0, 1, 2, 3, 4}};
+    nnf::MnistData mixed = nnf::shuffle(data, 1);
+
+    //every picture still has its own answer
+    float answer_total = 0.0f;
+    bool moved = false;
+    for (size_t i = 0; i < 5; ++i) {
+        check_number("shuffled picture keeps its answer", mixed.images.data()[i], mixed.labels[i]);
+        answer_total += mixed.labels[i];
+        if (mixed.labels[i] != i)
+            moved = true;
+    }
+
+    //nothing lost or doubled: the answers still add up to 0 + 1 + 2 + 3 + 4 = 10
+    check_number("shuffle keeps every picture", answer_total, 10.0f);
+
+    //the order actually changed
+    if (!moved)
+        fail("shuffle should change the order");
+
+    //the same seed gives the same order again
+    nnf::MnistData again = nnf::shuffle(data, 1);
+    for (size_t i = 0; i < 5; ++i) {
+        check_number("same seed, same order", again.labels[i], mixed.labels[i]);
+    }
+}
+
 int main() {
     test_load_mnist();
     test_batch();
     test_bad_files();
+    test_shuffle();
     return report();
 }

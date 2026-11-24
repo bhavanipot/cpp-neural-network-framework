@@ -69,24 +69,27 @@ int main() {
         //before training: guessing at random, so about 1 in 10 right
         std::cout << "before training: test accuracy " << accuracy(net, test) << "\n";
 
-        for (int epoch = 1; epoch <= 3; ++epoch) {
+        for (int epoch = 1; epoch <= 10; ++epoch) {
             //time each epoch, to see how fast training is
-            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point epoch_start = std::chrono::steady_clock::now();
+
+            //a new random order each epoch, so the batches are different every time
+            nnf::MnistData shuffled = nnf::shuffle(train, epoch);
 
             //one epoch = one pass through all 60,000 training pictures, 64 at a time
             for (size_t start = 0; start < train.labels.size(); start += batch_size) {
-                nnf::MnistData b = nnf::batch(train, start, batch_size);
+                nnf::MnistData b = nnf::batch(shuffled, start, batch_size);
 
                 opt.zero_grad();
                 nnf::Tensor loss = nnf::cross_entropy(net.forward(b.images), b.labels);
                 loss.backward();
                 opt.step();
 
-                if (start % 12800 == 0)
-                    std::cout << "epoch " << epoch << ", picture " << start << ": loss " << loss.sum() << "\n";
+                if (start == 0)
+                    std::cout << "epoch " << epoch << ": loss " << loss.sum() << "\n";
             }
 
-            std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start;
+            std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - epoch_start;
 
             //after each pass, check on the 10,000 pictures it never learns from
             std::cout << "after epoch " << epoch << ": test accuracy " << accuracy(net, test)

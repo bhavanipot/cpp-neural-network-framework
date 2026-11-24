@@ -17,4 +17,8 @@ MnistData load_mnist(const std::string& images_path, const std::string& labels_p
 //pictures start, start + 1, ... as a smaller set, for training a few at a time
 MnistData batch(const MnistData& data, size_t start, size_t count);
 
+//the same pictures and answers in a random order (each picture keeps its own answer)
+//the same seed always gives the same order, so results can be repeated
+MnistData shuffle(const MnistData& data, unsigned seed);
+
 }  // namespace nnf

@@ -1,5 +1,6 @@
-#include <algorithm>   //std::min
+#include <algorithm>   //std::min, std::shuffle
 #include <fstream>     //std::ifstream
+#include <random>      //std::mt19937
 #include <stdexcept>   //std::runtime_error
 #include "nnf/mnist.h"
 
@@ -73,6 +74,35 @@ MnistData batch(const MnistData& data, size_t start, size_t count) {
     }
 
     return MnistData{Tensor::from_vector(images, {end - start, pixels}), labels};
+}
+
+// the same pictures and answers in a random order
+//order {0, 1, 2, 3, 4} might become {3, 0, 4, 1, 2}: new picture 0 is old picture 3, and so on
+MnistData shuffle(const MnistData& data, unsigned seed) {
+    size_t count = data.labels.size();
+    size_t pixels = data.images.shape()[1];
+
+    //the new order: start with 0, 1, 2, ... then mix it up
+    std::vector<size_t> order(count);
+    for (size_t i = 0; i < count; ++i) {
+        order[i] = i;
+    }
+    std::mt19937 generator(seed);
+    std::shuffle(order.begin(), order.end(), generator);
+
+    //copy each picture and its answer to their new place, together
+    std::vector<float> images(count * pixels);
+    std::vector<size_t> labels(count);
+    const float* old_images = data.images.data();
+    for (size_t i = 0; i < count; ++i) {
+        size_t from = order[i];
+        for (size_t p = 0; p < pixels; ++p) {
+            images[i * pixels + p] = old_images[from * pixels + p];
+        }
+        labels[i] = data.labels[from];
+    }
+
+    return MnistData{Tensor::from_vector(images, {count, pixels}), labels};
 }
 
 }  // namespace nnf
