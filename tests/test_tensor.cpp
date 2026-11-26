@@ -122,6 +122,55 @@ static void test_matmul_matches_slow_version() {
     }
 }
 
+static void test_conv2d() {
+    //a 4 × 4 picture and two 2 × 2 filters: [1 0 / 0 1] and [0 1 / 1 0]
+    Tensor picture = Tensor::from_vector({1, 2, 0, 0,
+                                          3, 4, 0, 0,
+                                          0, 0, 5, 6,
+                                          0, 0, 7, 8}, {1, 4, 4});
+    Tensor filters = Tensor::from_vector({1, 0, 0, 1,
+                                          0, 1, 1, 0}, {2, 2, 2});
+
+    //each output is a 2 × 2 patch dotted with the filter, e.g. top-left: 1×1 + 2×0 + 3×0 + 4×1 = 5
+    //a 4 × 4 picture with 2 × 2 filters fits at 3 × 3 positions
+    check_tensor("conv2d", nnf::conv2d(picture, filters), {1, 2, 3, 3},
+                 {5, 2, 0, 3, 9, 6, 0, 7, 13,     //filter [1 0 / 0 1]
+                  5, 4, 0, 4, 0, 5, 0, 5, 13});   //filter [0 1 / 1 0]
+
+    try {
+        nnf::conv2d(picture, Tensor::zeros({1, 5, 5}));
+        fail("conv2d with a filter bigger than the picture should throw");
+    } catch (const std::invalid_argument&) {}
+
+    try {
+        nnf::conv2d(Tensor::zeros({4, 4}), filters);
+        fail("conv2d with a 2-D picture should throw");
+    } catch (const std::invalid_argument&) {}
+}
+
+static void test_max_pool2d() {
+    //the biggest of each 2 × 2 block
+    Tensor x = Tensor::from_vector({1, 3, 2, 0,
+                                    5, 2, 1, 4,
+                                    0, 7, 9, 1,
+                                    6, 1, 3, 2}, {1, 1, 4, 4});
+    check_tensor("max_pool2d", nnf::max_pool2d(x), {1, 1, 2, 2}, {5, 4, 7, 9});
+
+    //all the blame goes to the biggest of each block
+    x.set_requires_grad(true);
+    nnf::sum(nnf::max_pool2d(x)).backward();
+    check_tensor("max_pool2d blame", x.grad(), {1, 1, 4, 4},
+                 {0, 0, 0, 0,
+                  1, 0, 0, 1,
+                  0, 1, 1, 0,
+                  0, 0, 0, 0});
+
+    try {
+        nnf::max_pool2d(Tensor::zeros({1, 1, 3, 4}));
+        fail("max_pool2d with an odd height should throw");
+    } catch (const std::invalid_argument&) {}
+}
+
 //blame reads in-order tensors with a straight copy, and views (like a transpose) with the
 //slow index walk: both must give the same blame
 static void test_values_of_shortcut() {
@@ -408,6 +457,8 @@ static Tensor f_sum_axis1(const std::vector<Tensor>& x)      { return nnf::sum(x
 static Tensor f_mean_axis1(const std::vector<Tensor>& x)     { return nnf::sum(x[0].mean(1) * x[1]); }
 static Tensor f_softmax(const std::vector<Tensor>& x)        { return nnf::sum(nnf::exp(x[0]) / nnf::exp(x[0]).sum(1).reshape({2, 1}) * x[1]); }
 static Tensor f_layer(const std::vector<Tensor>& x)          { return nnf::mean(nnf::tanh(nnf::matmul(x[0], x[1]) + x[2])); }
+static Tensor f_conv2d(const std::vector<Tensor>& x)         { return nnf::sum(nnf::conv2d(x[0], x[1]) * x[2]); }
+static Tensor f_max_pool2d(const std::vector<Tensor>& x)     { return nnf::sum(nnf::max_pool2d(x[0]) * x[1]); }
 
 //a fresh, untracked copy of t's numbers
 static Tensor copy_of(const Tensor& t) {
@@ -544,6 +595,19 @@ static void test_activation_backward() {
     check_gradient("activations chained", f_activations, {x, y});
 }
 
+static void test_conv_backward() {
+    //conv2d: random pictures, filters and weights on each output (so every output's blame differs)
+    check_gradient("conv2d", f_conv2d,
+                   {Tensor::randn({2, 4, 4}, 1), Tensor::randn({2, 2, 2}, 2), Tensor::randn({2, 2, 3, 3}, 3)});
+
+    //max_pool2d: values far apart, so a small nudge never changes which one is biggest
+    Tensor x = Tensor::from_vector({1, 3, 2, 0,
+                                    5, 2.5f, 1.5f, 4,
+                                    0.5f, 7, 9, 1.2f,
+                                    6, 1.8f, 3.3f, 2.2f}, {1, 1, 4, 4});
+    check_gradient("max_pool2d", f_max_pool2d, {x, Tensor::from_vector({1, -2, 3, 0.5f}, {1, 1, 2, 2})});
+}
+
 static void test_matmul_backward() {
     //a {1,2} times b {2,1}: a's blame is b's numbers, b's blame is a's numbers
     Tensor a = Tensor::from_vector({1, 2}, {1, 2});
@@ -634,6 +698,9 @@ int main() {
     test_matmul_matches_slow_version();
     test_threaded_matmul();
     test_values_of_shortcut();
+    test_conv2d();
+    test_max_pool2d();
+    test_conv_backward();
     test_reshape();
     test_transpose_and_contiguous();
     test_functions();

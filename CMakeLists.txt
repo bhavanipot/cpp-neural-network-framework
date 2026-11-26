@@ -21,6 +21,9 @@ target_link_libraries(train_circle PRIVATE nnf)
 add_executable(train_mnist examples/train_mnist.cpp)
 target_link_libraries(train_mnist PRIVATE nnf)
 
+add_executable(train_mnist_cnn examples/train_mnist_cnn.cpp)
+target_link_libraries(train_mnist_cnn PRIVATE nnf)
+
 add_executable(predict_mnist examples/predict_mnist.cpp)
 target_link_libraries(predict_mnist PRIVATE nnf)
 

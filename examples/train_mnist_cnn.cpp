@@ -1,0 +1,104 @@
+// Read handwritten digits with a convolutional network (CNN).
+// Small filters slide over each picture to find strokes and curves wherever they are,
+// which gets past the ~98% limit of train_mnist's fully connected network.
+// Download the data first: sh scripts/download_mnist.sh
+// Build in Release so it runs fast:
+//   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ./build/train_mnist_cnn
+
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+#include "nnf/tensor.h"
+#include "nnf/layers.h"
+#include "nnf/losses.h"
+#include "nnf/mnist.h"
+#include "nnf/optim.h"
+#include "nnf/save.h"
+
+// picture -> 16 filters of 5 × 5 -> relu -> max pool -> 10 scores
+struct MnistCNN {
+    nnf::Conv2d conv{16, 5, 1};         //16 pattern detectors: {batch, 28, 28} -> {batch, 16, 24, 24}
+    nnf::Linear output{16 * 12 * 12, 10, 2};  //after pooling to 12 × 12, combine every map into 10 scores
+
+    nnf::Tensor forward(const nnf::Tensor& x) const {
+        size_t batch = x.shape()[0];
+        nnf::Tensor pictures = x.reshape({batch, 28, 28});              //back into squares
+        nnf::Tensor maps = nnf::relu(conv.forward(pictures));           //{batch, 16, 24, 24}
+        nnf::Tensor pooled = nnf::max_pool2d(maps);                     //{batch, 16, 12, 12}
+        return output.forward(pooled.reshape({batch, 16 * 12 * 12}));   //flatten, then 10 scores
+    }
+
+    //every weight from both layers, for the optimizer
+    std::vector<nnf::Tensor> parameters() const {
+        std::vector<nnf::Tensor> params = conv.parameters();
+        for (const nnf::Tensor& p : output.parameters()) {
+            params.push_back(p);
+        }
+        return params;
+    }
+};
+
+//fraction of pictures where the guess (the highest score) is the right digit
+//checked 1,000 at a time: all 10,000 at once would need about 370 MB for the conv maps
+static float accuracy(const MnistCNN& net, const nnf::MnistData& data) {
+    size_t correct = 0;
+    for (size_t start = 0; start < data.labels.size(); start += 1000) {
+        nnf::MnistData part = nnf::batch(data, start, 1000);
+        std::vector<size_t> guesses = nnf::argmax(net.forward(part.images));
+        for (size_t i = 0; i < guesses.size(); ++i) {
+            if (guesses[i] == part.labels[i])
+                ++correct;
+        }
+    }
+    return static_cast<float>(correct) / static_cast<float>(data.labels.size());
+}
+
+int main() {
+    try {
+        //training set: 60,000 pictures to learn from
+        //test set: 10,000 pictures never used for learning
+        nnf::MnistData train = nnf::load_mnist("data/train-images-idx3-ubyte", "data/train-labels-idx1-ubyte");
+        nnf::MnistData test = nnf::load_mnist("data/t10k-images-idx3-ubyte", "data/t10k-labels-idx1-ubyte");
+
+        MnistCNN net;
+        nnf::SGD opt(net.parameters(), 0.1f);
+        size_t batch_size = 64;
+
+        //before training: guessing at random, so about 1 in 10 right
+        std::cout << "before training: test accuracy " << accuracy(net, test) << "\n";
+
+        for (int epoch = 1; epoch <= 5; ++epoch) {
+            //time each epoch, to see how fast training is
+            std::chrono::steady_clock::time_point epoch_start = std::chrono::steady_clock::now();
+
+            //a new random order each epoch, so the batches are different every time
+            nnf::MnistData shuffled = nnf::shuffle(train, epoch);
+
+            //one epoch = one pass through all 60,000 training pictures, 64 at a time
+            for (size_t start = 0; start < train.labels.size(); start += batch_size) {
+                nnf::MnistData b = nnf::batch(shuffled, start, batch_size);
+
+                opt.zero_grad();
+                nnf::Tensor loss = nnf::cross_entropy(net.forward(b.images), b.labels);
+                loss.backward();
+                opt.step();
+
+                if (start == 0)
+                    std::cout << "epoch " << epoch << ": loss " << loss.sum() << "\n";
+            }
+
+            std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - epoch_start;
+
+            //after each pass, check on the 10,000 pictures it never learns from
+            std::cout << "after epoch " << epoch << ": test accuracy " << accuracy(net, test)
+                      << " (" << seconds.count() << " seconds)\n";
+        }
+
+        //keep what it learned (a separate file from train_mnist's weights)
+        nnf::save_parameters(net.parameters(), "data/mnist_cnn_weights.txt");
+        std::cout << "saved the weights to data/mnist_cnn_weights.txt\n";
+    } catch (const std::runtime_error& e) {
+        std::cout << e.what() << " (run scripts/download_mnist.sh first)\n";
+    }
+}

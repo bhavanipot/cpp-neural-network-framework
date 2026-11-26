@@ -315,6 +315,8 @@ std::string op_name(Op op) {
     if (op == Op::Reshape) return "Reshape";
     if (op == Op::Contiguous) return "Contiguous";
     if (op == Op::SumAxis) return "SumAxis";
+    if (op == Op::Conv2d) return "Conv2d";
+    if (op == Op::MaxPool2d) return "MaxPool2d";
     return "None";
 }
 
@@ -638,6 +640,82 @@ static void blame_matmul(TensorImpl& t) {
     }
 }
 
+//conv2d: each output added up pixel × filter number over its k × k patch, so
+//a filter number's blame gets  arriving blame × the pixel it was multiplied with
+//a pixel's blame gets  arriving blame × the filter number it was multiplied with
+//(added up over every position the filter visited)
+static void blame_conv2d(TensorImpl& t) {
+    TensorImpl& x = *t.parents[0];
+    TensorImpl& w = *t.parents[1];
+
+    size_t batch = x.shape[0];
+    size_t height = x.shape[1];
+    size_t width = x.shape[2];
+    size_t filters = w.shape[0];
+    size_t k = w.shape[1];
+    size_t out_h = height - k + 1;
+    size_t out_w = width - k + 1;
+
+    std::vector<float> x_nums = values_of(x);
+    std::vector<float> w_nums = values_of(w);
+
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t f = 0; f < filters; ++f) {
+            for (size_t row = 0; row < out_h; ++row) {
+                for (size_t col = 0; col < out_w; ++col) {
+                    float g = t.grad[((b * filters + f) * out_h + row) * out_w + col];  //blame arriving here
+
+                    for (size_t i = 0; i < k; ++i) {
+                        for (size_t j = 0; j < k; ++j) {
+                            size_t pixel = (b * height + row + i) * width + col + j;
+                            size_t weight = (f * k + i) * k + j;
+                            if (x.requires_grad) x.grad[pixel] += g * w_nums[weight];
+                            if (w.requires_grad) w.grad[weight] += g * x_nums[pixel];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+//max_pool2d: only the biggest number in each 2 × 2 block reached the output, the other 3
+//were thrown away, so all the blame goes to the biggest one and the others get none
+//[1 3 / 5 2] -> 5, so the blame goes back as [0 0 / g 0]
+static void blame_max_pool2d(TensorImpl& t) {
+    TensorImpl& x = *t.parents[0];
+
+    size_t batch = x.shape[0];
+    size_t channels = x.shape[1];
+    size_t height = x.shape[2];
+    size_t width = x.shape[3];
+    size_t out_h = height / 2;
+    size_t out_w = width / 2;
+
+    std::vector<float> x_nums = values_of(x);
+
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t c = 0; c < channels; ++c) {
+            for (size_t row = 0; row < out_h; ++row) {
+                for (size_t col = 0; col < out_w; ++col) {
+
+                    //find the biggest of the 2 × 2 block again
+                    size_t best = ((b * channels + c) * height + row * 2) * width + col * 2;
+                    for (size_t i = 0; i < 2; ++i) {
+                        for (size_t j = 0; j < 2; ++j) {
+                            size_t pos = ((b * channels + c) * height + row * 2 + i) * width + col * 2 + j;
+                            if (x_nums[pos] > x_nums[best])
+                                best = pos;
+                        }
+                    }
+
+                    x.grad[best] += t.grad[((b * channels + c) * out_h + row) * out_w + col];
+                }
+            }
+        }
+    }
+}
+
 //transpose: the numbers didn't change, only rows and columns swapped,
 //so the blame is swapped back: a[i][j] gets the blame of result[j][i]
 static void blame_transpose(TensorImpl& t) {
@@ -698,6 +776,8 @@ static void pass_blame_back(TensorImpl& t) {
     if (t.op == Op::Transpose) blame_transpose(t);
     if (t.op == Op::Reshape || t.op == Op::Contiguous) blame_same_order(t);
     if (t.op == Op::SumAxis)   blame_sum_axis(t);
+    if (t.op == Op::Conv2d)    blame_conv2d(t);
+    if (t.op == Op::MaxPool2d) blame_max_pool2d(t);
 }
 
 // fill in grad for every tracked tensor this one was made from
@@ -1165,6 +1245,116 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
     //if either input is tracked, write the receipt line for autograd
     if (a.requires_grad() || b.requires_grad())
         result.record(Op::Matmul, {a, b});
+
+    return result;
+}
+
+// 2-D convolution: slide each filter over each picture
+//x {batch, height, width}, w {filters, k, k} -> {batch, filters, height - k + 1, width - k + 1}
+//out[b][f][row][col] = the k × k patch of x starting at (row, col), dotted with filter f
+//one input channel for now (black and white); for colour or stacked conv layers, x becomes
+//{batch, channels, height, width}, w becomes {filters, channels, k, k}, and one more loop
+//adds up over the channels
+Tensor conv2d(const Tensor& x, const Tensor& w) {
+
+    //x is {batch, height, width}, w is {filters, k, k} with square filters
+    if (x.shape().size() != 3 || w.shape().size() != 3 || w.shape()[1] != w.shape()[2])
+        throw std::invalid_argument("conv2d: x must be {batch, height, width} and w {filters, k, k}");
+
+    size_t batch = x.shape()[0];
+    size_t height = x.shape()[1];
+    size_t width = x.shape()[2];
+    size_t filters = w.shape()[0];
+    size_t k = w.shape()[1];
+
+    //the filter has to fit inside the picture
+    if (k > height || k > width)
+        throw std::invalid_argument("conv2d: filter is bigger than the picture");
+
+    size_t out_h = height - k + 1;  //how many positions the filter fits at, going down
+    size_t out_w = width - k + 1;   //and going across
+
+    //both tensors must be stored in order
+    require_contiguous(x);
+    require_contiguous(w);
+
+    Tensor result = Tensor::zeros({batch, filters, out_h, out_w});
+
+    const float* x_nums = x.data();
+    const float* w_nums = w.data();
+    float* result_nums = result.data();
+
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t f = 0; f < filters; ++f) {
+            for (size_t row = 0; row < out_h; ++row) {
+                for (size_t col = 0; col < out_w; ++col) {
+
+                    //dot the k × k patch at (row, col) with filter f
+                    float total = 0.0f;
+                    for (size_t i = 0; i < k; ++i) {
+                        for (size_t j = 0; j < k; ++j) {
+                            total += x_nums[(b * height + row + i) * width + col + j]
+                                   * w_nums[(f * k + i) * k + j];
+                        }
+                    }
+                    result_nums[((b * filters + f) * out_h + row) * out_w + col] = total;
+                }
+            }
+        }
+    }
+
+    //if either input is tracked, write the receipt line for autograd
+    if (x.requires_grad() || w.requires_grad())
+        result.record(Op::Conv2d, {x, w});
+
+    return result;
+}
+
+// keep the biggest number in each 2 × 2 block, halving the height and width
+//[1 3 2 0 / 5 2 1 4 / 0 7 9 1 / 6 1 3 2] -> [5 4 / 7 9]
+//only 2 × 2 blocks for now (height and width must be even); other sizes would add a size argument
+Tensor max_pool2d(const Tensor& x) {
+
+    //x is {batch, channels, height, width}, with even height and width
+    if (x.shape().size() != 4)
+        throw std::invalid_argument("max_pool2d: x must be {batch, channels, height, width}");
+    if (x.shape()[2] % 2 != 0 || x.shape()[3] % 2 != 0)
+        throw std::invalid_argument("max_pool2d: height and width must be even");
+
+    size_t batch = x.shape()[0];
+    size_t channels = x.shape()[1];
+    size_t height = x.shape()[2];
+    size_t width = x.shape()[3];
+    size_t out_h = height / 2;
+    size_t out_w = width / 2;
+
+    Tensor ordered = x.contiguous();
+    const float* x_nums = ordered.data();
+
+    Tensor result = Tensor::zeros({batch, channels, out_h, out_w});
+    float* result_nums = result.data();
+
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t c = 0; c < channels; ++c) {
+            for (size_t row = 0; row < out_h; ++row) {
+                for (size_t col = 0; col < out_w; ++col) {
+
+                    //the biggest of the 2 × 2 block starting at (row × 2, col × 2)
+                    float biggest = x_nums[((b * channels + c) * height + row * 2) * width + col * 2];
+                    for (size_t i = 0; i < 2; ++i) {
+                        for (size_t j = 0; j < 2; ++j) {
+                            biggest = std::max(biggest, x_nums[((b * channels + c) * height + row * 2 + i) * width + col * 2 + j]);
+                        }
+                    }
+                    result_nums[((b * channels + c) * out_h + row) * out_w + col] = biggest;
+                }
+            }
+        }
+    }
+
+    //if the input is tracked, write the receipt line for autograd
+    if (x.requires_grad())
+        result.record(Op::MaxPool2d, {x});
 
     return result;
 }

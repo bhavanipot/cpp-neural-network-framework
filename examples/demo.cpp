@@ -375,6 +375,21 @@ int main() {
         std::cout << "skipped: " << e.what() << " (run scripts/download_mnist.sh)\n";
     }
 
+    // ---- convolution ----
+    std::cout << "--- convolution tests ---\n";
+    nnf::Tensor picture = nnf::Tensor::from_vector({1, 2, 0, 0,
+                                                    3, 4, 0, 0,
+                                                    0, 0, 5, 6,
+                                                    0, 0, 7, 8}, {1, 4, 4});  // one 4 × 4 picture
+    nnf::Tensor filter = nnf::Tensor::from_vector({1, 0, 0, 1}, {1, 2, 2});   // one 2 × 2 filter
+    filter.set_requires_grad(true);
+    nnf::Tensor maps = nnf::conv2d(picture, filter);
+    std::cout << maps.to_string() << "\n";                        // {1,1,3,3}: [5, 2, 0, 3, 9, 6, 0, 7, 13]
+    nnf::Tensor pooled = nnf::max_pool2d(nnf::Tensor::from_vector({1, 3, 2, 0, 5, 2, 1, 4, 0, 7, 9, 1, 6, 1, 3, 2}, {1, 1, 4, 4}));
+    std::cout << pooled.to_string() << "\n";                      // {1,1,2,2}: [5, 4, 7, 9], biggest of each 2 × 2 block
+    nnf::sum(maps).backward();
+    std::cout << "filter blame: " << filter.grad().to_string() << "\n";  // each filter number's blame = sum of the pixels it touched
+
     // ---- saving and loading weights ----
     std::cout << "--- save and load tests ---\n";
     nnf::Linear trained(3, 2, 1);

@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include "test_helpers.h"  //fail, check_number, check_tensor, report
 #include "nnf/layers.h"
+#include "nnf/losses.h"
 #include "nnf/optim.h"
 
 static void test_linear_shapes() {
@@ -76,10 +77,75 @@ static void test_linear_learns_a_line() {
     check_number("layer learned b", layer.bias().data()[0], 1.0f, 0.01f);
 }
 
+static void test_conv2d_layer() {
+    nnf::Conv2d layer(4, 3);  //4 filters, each 3 × 3
+
+    check_number("conv W filters", layer.weight().shape()[0], 4.0f);
+    check_number("conv W size", layer.weight().shape()[1], 3.0f);
+    check_tensor("conv b starts at zero", layer.bias(), {4, 1, 1}, {0, 0, 0, 0});
+    check_number("conv parameters are W and b", layer.parameters().size(), 2.0f);
+
+    //2 pictures of 6 × 6 -> 4 maps of 4 × 4 each
+    Tensor out = layer.forward(Tensor::zeros({2, 6, 6}));
+    check_number("conv output batch", out.shape()[0], 2.0f);
+    check_number("conv output filters", out.shape()[1], 4.0f);
+    check_number("conv output height", out.shape()[2], 4.0f);
+    check_number("conv output width", out.shape()[3], 4.0f);
+}
+
+static void test_conv2d_learns_lines() {
+    //6 × 6 pictures with a short line anywhere: vertical lines are class 0, horizontal are class 1
+    std::vector<float> pixels;
+    std::vector<size_t> answers;
+    for (size_t a = 0; a < 6; ++a) {
+        for (size_t b = 0; b < 4; ++b) {
+            for (size_t kind = 0; kind < 2; ++kind) {
+                std::vector<float> picture(36, 0.0f);
+                for (size_t step = 0; step < 3; ++step) {
+                    if (kind == 0) picture[(b + step) * 6 + a] = 1.0f;  //vertical: down column a
+                    else picture[a * 6 + b + step] = 1.0f;              //horizontal: along row a
+                }
+                pixels.insert(pixels.end(), picture.begin(), picture.end());
+                answers.push_back(kind);
+            }
+        }
+    }
+    size_t count = answers.size();  //48 pictures
+    Tensor x = Tensor::from_vector(pixels, {count, 6, 6});
+
+    //conv -> relu -> pool -> flatten -> 2 scores
+    nnf::Conv2d conv(4, 3, 1);   //{48, 6, 6} -> {48, 4, 4, 4}
+    nnf::Linear output(16, 2, 2); //pooled {48, 4, 2, 2} flattened to {48, 16}
+    std::vector<Tensor> params = conv.parameters();
+    for (const Tensor& p : output.parameters()) {
+        params.push_back(p);
+    }
+    nnf::SGD opt(params, 0.1f);
+
+    for (int step = 0; step < 400; ++step) {
+        opt.zero_grad();
+        Tensor pooled = nnf::max_pool2d(nnf::relu(conv.forward(x)));
+        nnf::cross_entropy(output.forward(pooled.reshape({count, 16})), answers).backward();
+        opt.step();
+    }
+
+    //every line, wherever it is, should be told apart
+    Tensor pooled = nnf::max_pool2d(nnf::relu(conv.forward(x)));
+    std::vector<size_t> guesses = nnf::argmax(output.forward(pooled.reshape({count, 16})));
+    size_t correct = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (guesses[i] == answers[i])
+            ++correct;
+    }
+    check_number("conv learns vertical vs horizontal lines", correct, static_cast<float>(count));
+}
+
 int main() {
     test_linear_shapes();
     test_linear_math();
     test_linear_init();
     test_linear_learns_a_line();
+    test_conv2d_layer();
+    test_conv2d_learns_lines();
     return report();
 }

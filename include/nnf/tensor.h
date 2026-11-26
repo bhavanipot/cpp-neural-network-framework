@@ -15,7 +15,8 @@ std::vector<size_t> contiguous_strides(const Shape& shape); //work out the strid
 
 //which operation made a tensor, so backward() knows which rule to use
 enum class Op { None, Add, Mul, Sum, Mean, Sub, Div, AddScalar, MulScalar, ScalarSub, ScalarDiv,
-                Relu, Exp, Log, Tanh, Matmul, Transpose, Reshape, Contiguous, SumAxis };
+                Relu, Exp, Log, Tanh, Matmul, Transpose, Reshape, Contiguous, SumAxis,
+                Conv2d, MaxPool2d };
 
 std::string op_name(Op op); //e.g. "Add" or "Mul", for printing
 
@@ -101,6 +102,10 @@ Tensor operator/(float a, const Tensor& b);
 
 // matrix multiply: {n, m} x {m, p} -> {n, p}
 Tensor matmul(const Tensor& a, const Tensor& b);
+
+// convolution: small filters that slide over pictures, finding patterns wherever they are
+Tensor conv2d(const Tensor& x, const Tensor& w);  //{batch, h, w} with {filters, k, k} -> {batch, filters, h-k+1, w-k+1}
+Tensor max_pool2d(const Tensor& x);                //biggest of each 2 × 2 block: {batch, c, h, w} -> {batch, c, h/2, w/2}
 
 // elementwise functions, applied to every number
 Tensor relu(const Tensor& a); //negatives become 0
