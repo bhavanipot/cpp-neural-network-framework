@@ -36,16 +36,16 @@ std::vector<Tensor> Linear::parameters() const {
 // make the filters random (He initialization: each output adds up k × k inputs) and b zero, both tracked
 Conv2d::Conv2d(size_t filters, size_t k, unsigned seed)
     : W_(Tensor::randn({filters, k, k}, seed) * std::sqrt(2.0f / static_cast<float>(k * k))),
-      b_(Tensor::zeros({filters, 1, 1})) {
+      b_(Tensor::zeros({filters})) {
 
     W_.set_requires_grad(true);
     b_.set_requires_grad(true);
 }
 
-// slide every filter over every picture, then add each filter's bias
-//b is {filters, 1, 1}, so broadcasting adds the same bias at every position of that filter's map
+// slide every filter over every picture, each map starting at its filter's bias
+//(conv2d adds the bias itself, which is much faster than + with broadcasting)
 Tensor Conv2d::forward(const Tensor& x) const {
-    return conv2d(x, W_) + b_;
+    return conv2d(x, W_, b_);
 }
 
 // the weights the optimizer should look after

@@ -383,8 +383,11 @@ int main() {
                                                     0, 0, 7, 8}, {1, 4, 4});  // one 4 × 4 picture
     nnf::Tensor filter = nnf::Tensor::from_vector({1, 0, 0, 1}, {1, 2, 2});   // one 2 × 2 filter
     filter.set_requires_grad(true);
-    nnf::Tensor maps = nnf::conv2d(picture, filter);
+    nnf::Tensor no_bias = nnf::Tensor::zeros({1});                // one bias per filter, 0 here
+    nnf::Tensor maps = nnf::conv2d(picture, filter, no_bias);
     std::cout << maps.to_string() << "\n";                        // {1,1,3,3}: [5, 2, 0, 3, 9, 6, 0, 7, 13]
+    nnf::Tensor filter_bias = nnf::Tensor::from_vector({10}, {1});
+    std::cout << nnf::conv2d(picture, filter, filter_bias).to_string() << "\n";  // the same + 10: [15, 12, 10, 13, 19, 16, 10, 17, 23]
     nnf::Tensor pooled = nnf::max_pool2d(nnf::Tensor::from_vector({1, 3, 2, 0, 5, 2, 1, 4, 0, 7, 9, 1, 6, 1, 3, 2}, {1, 1, 4, 4}));
     std::cout << pooled.to_string() << "\n";                      // {1,1,2,2}: [5, 4, 7, 9], biggest of each 2 × 2 block
     nnf::sum(maps).backward();

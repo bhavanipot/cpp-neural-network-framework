@@ -28,11 +28,11 @@ class Conv2d {
 public:
     Conv2d(size_t filters, size_t k, unsigned seed = 42);
 
-    Tensor forward(const Tensor& x) const;    //conv2d(x, W) + b
+    Tensor forward(const Tensor& x) const;    //conv2d(x, W, b)
     std::vector<Tensor> parameters() const;   //{W, b}, to hand to the optimizer
 
     Tensor weight() const { return W_; }      //W, shape {filters, k, k}
-    Tensor bias() const { return b_; }        //b, shape {filters, 1, 1}
+    Tensor bias() const { return b_; }        //b, shape {filters}
 
 private:
     Tensor W_;            //the filters

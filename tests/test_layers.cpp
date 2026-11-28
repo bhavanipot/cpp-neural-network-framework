@@ -82,7 +82,7 @@ static void test_conv2d_layer() {
 
     check_number("conv W filters", layer.weight().shape()[0], 4.0f);
     check_number("conv W size", layer.weight().shape()[1], 3.0f);
-    check_tensor("conv b starts at zero", layer.bias(), {4, 1, 1}, {0, 0, 0, 0});
+    check_tensor("conv b starts at zero", layer.bias(), {4}, {0, 0, 0, 0});
     check_number("conv parameters are W and b", layer.parameters().size(), 2.0f);
 
     //2 pictures of 6 × 6 -> 4 maps of 4 × 4 each
