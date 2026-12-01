@@ -188,7 +188,7 @@ static void test_conv2d_channels() {
     check_tensor("corner found after relu", nnf::relu(out), {1, 1, 2, 2}, {0, 1, 0, 0});
 }
 
-//big convolutions are split across threads, with the loops reordered (about 9x faster forward):
+//big convolutions are split across threads and done as matmuls (im2col):
 //41 pictures and 7 filters don't split evenly into threads, so the leftovers get checked too
 //3 channels, so every channel's share gets checked too
 //sum(conv2d(x, w, bias) × m) has simple blames to check against:

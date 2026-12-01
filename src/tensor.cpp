@@ -645,104 +645,109 @@ static void blame_matmul(TensorImpl& t) {
     }
 }
 
-// ---- conv2d helpers: each thread's share of a convolution ----
-//the loops go filter number (i, j) outside and output row/column inside: for each filter
-//number, add (filter number × the picture shifted by i, j) to the whole map. the innermost
-//loop then walks along a row (24 numbers in order) instead of over a 5-number filter row,
-//which reads memory in order and lets the compiler use SIMD (about 4x faster)
-
-//every helper has a channel loop c: filter f has one k × k grid per channel, each grid slides
-//over its own channel, and all the channels add into the same map
+// ---- conv2d helpers: convolution as a matmul ("im2col") ----
+//every output number is a patch of the picture dotted with a filter, which is exactly what
+//one row × one column of a matmul is. so for each picture:
+//  1. im2col: copy every patch into a table, cols {channels × k × k, out_h × out_w}
+//     (column p holds the patch for output position p)
+//  2. filters {filters, channels × k × k} × cols = the maps {filters, out_h × out_w}
+//this reuses the fast matmul helpers above. looping over the maps directly was slow for small
+//maps: conv2's maps are 8 × 8, so the innermost loop was only 8 long; here it is 64 long
 //x[b][c][r][col] is at ((b * channels + c) * height + r) * width + col
-//w[f][c][i][j] is at ((f * channels + c) * k + i) * k + j
+//w[f][c][i][j] is at ((f * channels + c) * k + i) * k + j, which is row f, column (c × k + i) × k + j
+
+//fill cols with picture b's patches: cols[(c × k + i) × k + j][row × out_w + col] = x[b][c][row + i][col + j]
+static void im2col(const float* x_nums, float* cols, size_t b, size_t channels,
+                   size_t height, size_t width, size_t k) {
+    size_t out_h = height - k + 1;
+    size_t out_w = width - k + 1;
+
+    for (size_t c = 0; c < channels; ++c) {
+        for (size_t i = 0; i < k; ++i) {
+            for (size_t j = 0; j < k; ++j) {
+                float* cols_row = cols + ((c * k + i) * k + j) * out_h * out_w;  //one row of the table
+                for (size_t row = 0; row < out_h; ++row) {
+                    for (size_t col = 0; col < out_w; ++col) {
+                        cols_row[row * out_w + col] = x_nums[((b * channels + c) * height + row + i) * width + col + j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+//the opposite of im2col, for blame: each table number's blame goes back to the pixel it was
+//copied from (a pixel is copied into up to k × k patches, so its blame is added up over all of them)
+static void col2im(const float* cols_grad, float* x_grad, size_t b, size_t channels,
+                   size_t height, size_t width, size_t k) {
+    size_t out_h = height - k + 1;
+    size_t out_w = width - k + 1;
+
+    for (size_t c = 0; c < channels; ++c) {
+        for (size_t i = 0; i < k; ++i) {
+            for (size_t j = 0; j < k; ++j) {
+                const float* cols_row = cols_grad + ((c * k + i) * k + j) * out_h * out_w;
+                for (size_t row = 0; row < out_h; ++row) {
+                    for (size_t col = 0; col < out_w; ++col) {
+                        x_grad[((b * channels + c) * height + row + i) * width + col + j] += cols_row[row * out_w + col];
+                    }
+                }
+            }
+        }
+    }
+}
 
 //pictures b_start to b_end of conv2d
 static void conv2d_pictures(const float* x_nums, const float* w_nums, const float* bias_nums,
                             float* result_nums, size_t channels, size_t filters,
                             size_t height, size_t width, size_t k,
                             size_t b_start, size_t b_end) {
-    size_t out_h = height - k + 1;
-    size_t out_w = width - k + 1;
+    size_t patch = channels * k * k;                         //numbers in one patch
+    size_t positions = (height - k + 1) * (width - k + 1);   //output positions in one map
+    std::vector<float> cols(patch * positions);              //this thread's own table
 
     for (size_t b = b_start; b < b_end; ++b) {
-        for (size_t f = 0; f < filters; ++f) {
-            //each map starts at its filter's bias, then the filter adds on top
-            for (size_t row = 0; row < out_h; ++row) {
-                for (size_t col = 0; col < out_w; ++col) {
-                    result_nums[((b * filters + f) * out_h + row) * out_w + col] = bias_nums[f];
-                }
-            }
+        float* maps = result_nums + b * filters * positions;  //picture b's maps, {filters, positions}
 
-            for (size_t c = 0; c < channels; ++c) {
-                for (size_t i = 0; i < k; ++i) {
-                    for (size_t j = 0; j < k; ++j) {
-                        float w_value = w_nums[((f * channels + c) * k + i) * k + j];
-                        for (size_t row = 0; row < out_h; ++row) {
-                            for (size_t col = 0; col < out_w; ++col) {
-                                result_nums[((b * filters + f) * out_h + row) * out_w + col] +=
-                                    w_value * x_nums[((b * channels + c) * height + row + i) * width + col + j];
-                            }
-                        }
-                    }
-                }
+        //each map starts at its filter's bias, then the matmul adds on top
+        for (size_t f = 0; f < filters; ++f) {
+            for (size_t p = 0; p < positions; ++p) {
+                maps[f * positions + p] = bias_nums[f];
             }
         }
+
+        im2col(x_nums, cols.data(), b, channels, height, width, k);
+        matmul_rows(w_nums, cols.data(), maps, patch, positions, 0, filters);  //maps += filters × cols
     }
 }
 
-//filter blame for filters f_start to f_end, added up over every picture
-//split by filter, not picture: every picture adds into the same filter blame,
-//so splitting by picture would have threads writing the same numbers
-static void conv2d_filter_blame(const float* x_nums, const float* blame, float* w_grad,
-                                size_t batch, size_t channels, size_t filters,
-                                size_t height, size_t width, size_t k,
-                                size_t f_start, size_t f_end) {
-    size_t out_h = height - k + 1;
-    size_t out_w = width - k + 1;
-
-    for (size_t f = f_start; f < f_end; ++f) {
-        for (size_t b = 0; b < batch; ++b) {
-            for (size_t c = 0; c < channels; ++c) {
-                for (size_t i = 0; i < k; ++i) {
-                    for (size_t j = 0; j < k; ++j) {
-                        float total = 0.0f;
-                        for (size_t row = 0; row < out_h; ++row) {
-                            for (size_t col = 0; col < out_w; ++col) {
-                                total += blame[((b * filters + f) * out_h + row) * out_w + col]
-                                       * x_nums[((b * channels + c) * height + row + i) * width + col + j];
-                            }
-                        }
-                        w_grad[((f * channels + c) * k + i) * k + j] += total;
-                    }
-                }
-            }
-        }
-    }
-}
-
-//picture blame for pictures b_start to b_end: each thread writes only its own pictures' blame
-static void conv2d_picture_blame(const float* w_nums, const float* blame, float* x_grad,
-                                 size_t channels, size_t filters,
-                                 size_t height, size_t width, size_t k,
-                                 size_t b_start, size_t b_end) {
-    size_t out_h = height - k + 1;
-    size_t out_w = width - k + 1;
+//blame for pictures b_start to b_end, the same as matmul's blame with a = filters, b = cols:
+//  filter blame += map blame × colsᵀ    (blame_a_rows)
+//  table blame   = filtersᵀ × map blame (blame_b_rows), then col2im sends it back to the pixels
+//w_grad or x_grad is nullptr when that blame isn't needed
+static void conv2d_blame_pictures(const float* x_nums, const float* w_nums, const float* blame,
+                                  float* w_grad, float* x_grad, size_t channels, size_t filters,
+                                  size_t height, size_t width, size_t k,
+                                  size_t b_start, size_t b_end) {
+    size_t patch = channels * k * k;
+    size_t positions = (height - k + 1) * (width - k + 1);
+    std::vector<float> cols(patch * positions);
+    std::vector<float> cols_grad(patch * positions);
 
     for (size_t b = b_start; b < b_end; ++b) {
-        for (size_t f = 0; f < filters; ++f) {
-            for (size_t c = 0; c < channels; ++c) {
-                for (size_t i = 0; i < k; ++i) {
-                    for (size_t j = 0; j < k; ++j) {
-                        float w_value = w_nums[((f * channels + c) * k + i) * k + j];
-                        for (size_t row = 0; row < out_h; ++row) {
-                            for (size_t col = 0; col < out_w; ++col) {
-                                x_grad[((b * channels + c) * height + row + i) * width + col + j] +=
-                                    blame[((b * filters + f) * out_h + row) * out_w + col] * w_value;
-                            }
-                        }
-                    }
-                }
+        const float* map_blame = blame + b * filters * positions;  //picture b's map blame, {filters, positions}
+
+        if (w_grad != nullptr) {
+            im2col(x_nums, cols.data(), b, channels, height, width, k);
+            blame_a_rows(map_blame, cols.data(), w_grad, patch, positions, 0, filters);
+        }
+
+        if (x_grad != nullptr) {
+            for (size_t n = 0; n < cols_grad.size(); ++n) {
+                cols_grad[n] = 0.0f;
             }
+            blame_b_rows(w_nums, map_blame, cols_grad.data(), filters, patch, positions, 0, patch);
+            col2im(cols_grad.data(), x_grad, b, channels, height, width, k);
         }
     }
 }
@@ -766,10 +771,6 @@ static void blame_conv2d(TensorImpl& t) {
     size_t out_h = height - k + 1;
     size_t out_w = width - k + 1;
 
-    std::vector<float> x_nums = values_of(x);
-    std::vector<float> w_nums = values_of(w);
-    size_t threads = threads_for(batch * filters * channels * out_h * out_w * k * k);
-
     //the biases' blame: bias f was added to every number of filter f's maps,
     //so it gets the blame of all of them added up (one quick pass, no threads needed)
     if (bias.requires_grad) {
@@ -784,42 +785,43 @@ static void blame_conv2d(TensorImpl& t) {
         }
     }
 
-    //the filters' blame: split by filter, each thread writes only its own filters' blame
-    if (w.requires_grad) {
-        if (threads == 1) {
-            conv2d_filter_blame(x_nums.data(), t.grad.data(), w.grad.data(),
-                                batch, channels, filters, height, width, k, 0, filters);
-        } else {
-            size_t per_thread = (filters + threads - 1) / threads;
-            std::vector<std::thread> workers;
-            for (size_t n = 0; n < threads; ++n) {
-                size_t start = std::min(filters, n * per_thread);
-                size_t end = std::min(filters, start + per_thread);
-                workers.push_back(std::thread(conv2d_filter_blame, x_nums.data(), t.grad.data(), w.grad.data(),
-                                              batch, channels, filters, height, width, k, start, end));
-            }
-            for (std::thread& worker : workers) {
-                worker.join();
-            }
+    if (!w.requires_grad && !x.requires_grad)
+        return;
+
+    std::vector<float> x_nums = values_of(x);
+    std::vector<float> w_nums = values_of(w);
+    size_t threads = threads_for(batch * filters * channels * out_h * out_w * k * k);
+
+    //split by picture: each thread writes only its own pictures' blame in x.grad.
+    //but every picture adds into the same filter blame, so each thread adds into its
+    //own copy (w_parts), and the copies are added together once every thread is done
+    std::vector<std::vector<float>> w_parts(threads, std::vector<float>(w.grad.size(), 0.0f));
+    float* x_grad = x.requires_grad ? x.grad.data() : nullptr;
+
+    if (threads == 1) {
+        conv2d_blame_pictures(x_nums.data(), w_nums.data(), t.grad.data(),
+                              w.requires_grad ? w_parts[0].data() : nullptr, x_grad,
+                              channels, filters, height, width, k, 0, batch);
+    } else {
+        size_t per_thread = (batch + threads - 1) / threads;
+        std::vector<std::thread> workers;
+        for (size_t n = 0; n < threads; ++n) {
+            size_t start = std::min(batch, n * per_thread);
+            size_t end = std::min(batch, start + per_thread);
+            float* w_part = w.requires_grad ? w_parts[n].data() : nullptr;
+            workers.push_back(std::thread(conv2d_blame_pictures, x_nums.data(), w_nums.data(), t.grad.data(),
+                                          w_part, x_grad, channels, filters, height, width, k, start, end));
+        }
+        for (std::thread& worker : workers) {
+            worker.join();
         }
     }
 
-    //the pictures' blame: split by picture, each thread writes only its own pictures' blame
-    if (x.requires_grad) {
-        if (threads == 1) {
-            conv2d_picture_blame(w_nums.data(), t.grad.data(), x.grad.data(),
-                                 channels, filters, height, width, k, 0, batch);
-        } else {
-            size_t per_thread = (batch + threads - 1) / threads;
-            std::vector<std::thread> workers;
-            for (size_t n = 0; n < threads; ++n) {
-                size_t start = std::min(batch, n * per_thread);
-                size_t end = std::min(batch, start + per_thread);
-                workers.push_back(std::thread(conv2d_picture_blame, w_nums.data(), t.grad.data(), x.grad.data(),
-                                              channels, filters, height, width, k, start, end));
-            }
-            for (std::thread& worker : workers) {
-                worker.join();
+    //add every thread's filter blame together
+    if (w.requires_grad) {
+        for (size_t n = 0; n < threads; ++n) {
+            for (size_t i = 0; i < w.grad.size(); ++i) {
+                w.grad[i] += w_parts[n][i];
             }
         }
     }
