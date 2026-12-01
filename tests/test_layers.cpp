@@ -78,15 +78,16 @@ static void test_linear_learns_a_line() {
 }
 
 static void test_conv2d_layer() {
-    nnf::Conv2d layer(4, 3);  //4 filters, each 3 × 3
+    nnf::Conv2d layer(2, 4, 3);  //2 channels in, 4 filters, each 3 × 3
 
     check_number("conv W filters", layer.weight().shape()[0], 4.0f);
-    check_number("conv W size", layer.weight().shape()[1], 3.0f);
+    check_number("conv W channels", layer.weight().shape()[1], 2.0f);
+    check_number("conv W size", layer.weight().shape()[2], 3.0f);
     check_tensor("conv b starts at zero", layer.bias(), {4}, {0, 0, 0, 0});
     check_number("conv parameters are W and b", layer.parameters().size(), 2.0f);
 
-    //2 pictures of 6 × 6 -> 4 maps of 4 × 4 each
-    Tensor out = layer.forward(Tensor::zeros({2, 6, 6}));
+    //2 pictures with 2 channels of 6 × 6 -> 4 maps of 4 × 4 each
+    Tensor out = layer.forward(Tensor::zeros({2, 2, 6, 6}));
     check_number("conv output batch", out.shape()[0], 2.0f);
     check_number("conv output filters", out.shape()[1], 4.0f);
     check_number("conv output height", out.shape()[2], 4.0f);
@@ -111,10 +112,10 @@ static void test_conv2d_learns_lines() {
         }
     }
     size_t count = answers.size();  //48 pictures
-    Tensor x = Tensor::from_vector(pixels, {count, 6, 6});
+    Tensor x = Tensor::from_vector(pixels, {count, 1, 6, 6});  //black and white: 1 channel
 
     //conv -> relu -> pool -> flatten -> 2 scores
-    nnf::Conv2d conv(4, 3, 1);   //{48, 6, 6} -> {48, 4, 4, 4}
+    nnf::Conv2d conv(1, 4, 3, 1);   //{48, 1, 6, 6} -> {48, 4, 4, 4}
     nnf::Linear output(16, 2, 2); //pooled {48, 4, 2, 2} flattened to {48, 16}
     std::vector<Tensor> params = conv.parameters();
     for (const Tensor& p : output.parameters()) {

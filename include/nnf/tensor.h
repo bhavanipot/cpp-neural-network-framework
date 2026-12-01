@@ -104,7 +104,7 @@ Tensor operator/(float a, const Tensor& b);
 Tensor matmul(const Tensor& a, const Tensor& b);
 
 // convolution: small filters that slide over pictures, finding patterns wherever they are
-Tensor conv2d(const Tensor& x, const Tensor& w, const Tensor& bias);  //{batch, h, w} with {filters, k, k} and bias {filters} -> {batch, filters, h-k+1, w-k+1}
+Tensor conv2d(const Tensor& x, const Tensor& w, const Tensor& bias);  //{batch, channels, h, w} with {filters, channels, k, k} and bias {filters} -> {batch, filters, h-k+1, w-k+1}
 Tensor max_pool2d(const Tensor& x);                //biggest of each 2 × 2 block: {batch, c, h, w} -> {batch, c, h/2, w/2}
 
 // elementwise functions, applied to every number

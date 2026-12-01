@@ -1,6 +1,7 @@
 // Read handwritten digits with a convolutional network (CNN).
 // Small filters slide over each picture to find strokes and curves wherever they are,
 // which gets past the ~98% limit of train_mnist's fully connected network.
+// A second conv layer then combines those strokes into shapes (corners, loops, crossings).
 // Download the data first: sh scripts/download_mnist.sh
 // Build in Release so it runs fast:
 //   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ./build/train_mnist_cnn
@@ -16,22 +17,27 @@
 #include "nnf/optim.h"
 #include "nnf/save.h"
 
-// picture -> 16 filters of 5 × 5 -> relu -> max pool -> 10 scores
+// picture -> conv 1 (strokes) -> relu -> pool -> conv 2 (shapes) -> relu -> pool -> 10 scores
 struct MnistCNN {
-    nnf::Conv2d conv{16, 5, 1};         //16 pattern detectors: {batch, 28, 28} -> {batch, 16, 24, 24}
-    nnf::Linear output{16 * 12 * 12, 10, 2};  //after pooling to 12 × 12, combine every map into 10 scores
+    nnf::Conv2d conv1{1, 16, 5, 1};          //16 stroke detectors: {batch, 1, 28, 28} -> {batch, 16, 24, 24}
+    nnf::Conv2d conv2{16, 32, 5, 2};         //32 shape detectors, each reading all 16 stroke maps:
+                                             //{batch, 16, 12, 12} -> {batch, 32, 8, 8}
+    nnf::Linear output{32 * 4 * 4, 10, 3};   //after pooling to 4 × 4, combine every shape map into 10 scores
 
     nnf::Tensor forward(const nnf::Tensor& x) const {
         size_t batch = x.shape()[0];
-        nnf::Tensor pictures = x.reshape({batch, 28, 28});              //back into squares
-        nnf::Tensor maps = nnf::relu(conv.forward(pictures));           //{batch, 16, 24, 24}
-        nnf::Tensor pooled = nnf::max_pool2d(maps);                     //{batch, 16, 12, 12}
-        return output.forward(pooled.reshape({batch, 16 * 12 * 12}));   //flatten, then 10 scores
+        nnf::Tensor pictures = x.reshape({batch, 1, 28, 28});                           //back into squares, 1 channel
+        nnf::Tensor strokes = nnf::max_pool2d(nnf::relu(conv1.forward(pictures)));     //{batch, 16, 12, 12}
+        nnf::Tensor shapes = nnf::max_pool2d(nnf::relu(conv2.forward(strokes)));       //{batch, 32, 4, 4}
+        return output.forward(shapes.reshape({batch, 32 * 4 * 4}));                     //flatten, then 10 scores
     }
 
-    //every weight from both layers, for the optimizer
+    //every weight from all three layers, for the optimizer
     std::vector<nnf::Tensor> parameters() const {
-        std::vector<nnf::Tensor> params = conv.parameters();
+        std::vector<nnf::Tensor> params = conv1.parameters();
+        for (const nnf::Tensor& p : conv2.parameters()) {
+            params.push_back(p);
+        }
         for (const nnf::Tensor& p : output.parameters()) {
             params.push_back(p);
         }
@@ -40,7 +46,7 @@ struct MnistCNN {
 };
 
 //fraction of pictures where the guess (the highest score) is the right digit
-//checked 1,000 at a time: all 10,000 at once would need about 370 MB for the conv maps
+//checked 1,000 at a time: all 10,000 at once would need hundreds of MB for the conv maps
 static float accuracy(const MnistCNN& net, const nnf::MnistData& data) {
     size_t correct = 0;
     for (size_t start = 0; start < data.labels.size(); start += 1000) {

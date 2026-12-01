@@ -123,13 +123,13 @@ static void test_matmul_matches_slow_version() {
 }
 
 static void test_conv2d() {
-    //a 4 × 4 picture and two 2 × 2 filters: [1 0 / 0 1] and [0 1 / 1 0]
+    //a 4 × 4 black and white picture (1 channel) and two 2 × 2 filters: [1 0 / 0 1] and [0 1 / 1 0]
     Tensor picture = Tensor::from_vector({1, 2, 0, 0,
                                           3, 4, 0, 0,
                                           0, 0, 5, 6,
-                                          0, 0, 7, 8}, {1, 4, 4});
+                                          0, 0, 7, 8}, {1, 1, 4, 4});
     Tensor filters = Tensor::from_vector({1, 0, 0, 1,
-                                          0, 1, 1, 0}, {2, 2, 2});
+                                          0, 1, 1, 0}, {2, 1, 2, 2});
 
     //each output is a 2 × 2 patch dotted with the filter, e.g. top-left: 1×1 + 2×0 + 3×0 + 4×1 = 5
     //a 4 × 4 picture with 2 × 2 filters fits at 3 × 3 positions
@@ -144,7 +144,7 @@ static void test_conv2d() {
                   25, 24, 20, 24, 20, 25, 20, 25, 33});
 
     try {
-        nnf::conv2d(picture, Tensor::zeros({1, 5, 5}), Tensor::zeros({1}));
+        nnf::conv2d(picture, Tensor::zeros({1, 1, 5, 5}), Tensor::zeros({1}));
         fail("conv2d with a filter bigger than the picture should throw");
     } catch (const std::invalid_argument&) {}
 
@@ -157,17 +157,47 @@ static void test_conv2d() {
         nnf::conv2d(picture, filters, Tensor::zeros({3}));
         fail("conv2d with 3 biases for 2 filters should throw");
     } catch (const std::invalid_argument&) {}
+
+    try {
+        nnf::conv2d(picture, Tensor::zeros({2, 3, 2, 2}), no_bias);
+        fail("conv2d with 3 grids per filter for a 1-channel picture should throw");
+    } catch (const std::invalid_argument&) {}
+}
+
+//2 channels: the stroke maps of a "7" (H = horizontal strokes, V = vertical strokes)
+//and one filter that looks for a corner: H at its top-left AND V down its right side
+static void test_conv2d_channels() {
+    Tensor maps = Tensor::from_vector({1, 1, 0,      //H: a bar across the top
+                                       0, 0, 0,
+                                       0, 0, 0,
+                                       0, 0, 1,      //V: a line down the right
+                                       0, 0, 1,
+                                       0, 0, 0}, {1, 2, 3, 3});
+    Tensor corner = Tensor::from_vector({1, 0,       //grid for H
+                                         0, 0,
+                                         0, 1,       //grid for V
+                                         0, 1}, {1, 2, 2, 2});
+    Tensor bias = Tensor::from_vector({-2}, {1});    //needs both strokes to get above 0
+
+    //each output = H vote + V vote - 2, e.g. at (0, 1): H 1 + V 2 - 2 = 1
+    //(0, 0): 1 + 0 - 2 = -1   (1, 0): 0 + 0 - 2 = -2   (1, 1): 0 + 1 - 2 = -1
+    Tensor out = nnf::conv2d(maps, corner, bias);
+    check_tensor("conv2d adds up every channel", out, {1, 1, 2, 2}, {-1, 1, -2, -1});
+
+    //after relu only the corner of the 7 is left
+    check_tensor("corner found after relu", nnf::relu(out), {1, 1, 2, 2}, {0, 1, 0, 0});
 }
 
 //big convolutions are split across threads, with the loops reordered (about 9x faster forward):
 //41 pictures and 7 filters don't split evenly into threads, so the leftovers get checked too
+//3 channels, so every channel's share gets checked too
 //sum(conv2d(x, w, bias) × m) has simple blames to check against:
 //w's blame = m × the pixels each filter number met, x's blame = m × the filter numbers each pixel met,
 //bias's blame = m added up over its filter's maps
 static void test_threaded_conv2d() {
-    size_t batch = 41, size = 16, filters = 7, k = 5, out = size - k + 1;  //41 × 7 × 12 × 12 × 25 = 1.03 million
-    Tensor x = Tensor::randn({batch, size, size}, 1);
-    Tensor w = Tensor::randn({filters, k, k}, 2);
+    size_t batch = 41, channels = 3, size = 16, filters = 7, k = 5, out = size - k + 1;  //41 × 7 × 3 × 12 × 12 × 25 = 3.1 million
+    Tensor x = Tensor::randn({batch, channels, size, size}, 1);
+    Tensor w = Tensor::randn({filters, channels, k, k}, 2);
     Tensor m = Tensor::randn({batch, filters, out, out}, 3);
     Tensor bias = Tensor::randn({filters}, 4);
     x.set_requires_grad(true);
@@ -178,8 +208,8 @@ static void test_threaded_conv2d() {
 
     //the plain formula, worked out the slow way
     std::vector<float> slow_maps(batch * filters * out * out, 0.0f);
-    std::vector<float> slow_x_blame(batch * size * size, 0.0f);
-    std::vector<float> slow_w_blame(filters * k * k, 0.0f);
+    std::vector<float> slow_x_blame(batch * channels * size * size, 0.0f);
+    std::vector<float> slow_w_blame(filters * channels * k * k, 0.0f);
     std::vector<float> slow_bias_blame(filters, 0.0f);
     for (size_t b = 0; b < batch; ++b) {
         for (size_t f = 0; f < filters; ++f) {
@@ -188,13 +218,15 @@ static void test_threaded_conv2d() {
                     size_t o = ((b * filters + f) * out + row) * out + col;
                     slow_maps[o] += bias.data()[f];        //every map starts at its bias
                     slow_bias_blame[f] += m.data()[o];     //so the bias gets all of its map's blame
-                    for (size_t i = 0; i < k; ++i) {
-                        for (size_t j = 0; j < k; ++j) {
-                            size_t pixel = (b * size + row + i) * size + col + j;
-                            size_t weight = (f * k + i) * k + j;
-                            slow_maps[o] += x.data()[pixel] * w.data()[weight];
-                            slow_x_blame[pixel] += m.data()[o] * w.data()[weight];
-                            slow_w_blame[weight] += m.data()[o] * x.data()[pixel];
+                    for (size_t c = 0; c < channels; ++c) {
+                        for (size_t i = 0; i < k; ++i) {
+                            for (size_t j = 0; j < k; ++j) {
+                                size_t pixel = ((b * channels + c) * size + row + i) * size + col + j;
+                                size_t weight = ((f * channels + c) * k + i) * k + j;
+                                slow_maps[o] += x.data()[pixel] * w.data()[weight];
+                                slow_x_blame[pixel] += m.data()[o] * w.data()[weight];
+                                slow_w_blame[weight] += m.data()[o] * x.data()[pixel];
+                            }
                         }
                     }
                 }
@@ -258,6 +290,20 @@ static void test_values_of_shortcut() {
 
     check_tensor("blame through a view", x1.grad(), {2, 3}, {1, 3, 5, 2, 4, 6});
     check_tensor("blame through in-order", x2.grad(), {2, 3}, {1, 3, 5, 2, 4, 6});
+}
+
+//relu's blame is multiplied by keep (1 or 0) instead of using an if (2.6 ms -> 0.13 ms per CNN batch):
+//every blame must be exactly m where x was positive, and exactly 0 everywhere else
+static void test_relu_blame_mask() {
+    Tensor x = Tensor::randn({1000}, 1);
+    Tensor m = Tensor::randn({1000}, 2);
+    x.set_requires_grad(true);
+    nnf::sum(nnf::relu(x) * m).backward();
+
+    for (size_t i = 0; i < 1000; ++i) {
+        float expected = x.data()[i] > 0.0f ? m.data()[i] : 0.0f;
+        check_number("relu blame mask", x.grad().data()[i], expected, 0.0f);
+    }
 }
 
 //big matmuls are split across threads (about 3x faster at the MNIST size, 0.5 ms -> 0.2 ms)
@@ -665,10 +711,10 @@ static void test_activation_backward() {
 }
 
 static void test_conv_backward() {
-    //conv2d: random pictures, filters, biases and weights on each output (so every output's blame differs)
+    //conv2d: random pictures (2 channels), filters, biases and weights on each output (so every output's blame differs)
     check_gradient("conv2d", f_conv2d,
-                   {Tensor::randn({2, 4, 4}, 1), Tensor::randn({2, 2, 2}, 2), Tensor::randn({2}, 4),
-                    Tensor::randn({2, 2, 3, 3}, 3)});
+                   {Tensor::randn({2, 2, 4, 4}, 1), Tensor::randn({3, 2, 2, 2}, 2), Tensor::randn({3}, 4),
+                    Tensor::randn({2, 3, 3, 3}, 3)});
 
     //max_pool2d: values far apart, so a small nudge never changes which one is biggest
     Tensor x = Tensor::from_vector({1, 3, 2, 0,
@@ -768,7 +814,9 @@ int main() {
     test_matmul_matches_slow_version();
     test_threaded_matmul();
     test_values_of_shortcut();
+    test_relu_blame_mask();
     test_conv2d();
+    test_conv2d_channels();
     test_threaded_conv2d();
     test_max_pool2d();
     test_conv_backward();

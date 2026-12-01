@@ -33,9 +33,9 @@ std::vector<Tensor> Linear::parameters() const {
     return {W_, b_};
 }
 
-// make the filters random (He initialization: each output adds up k × k inputs) and b zero, both tracked
-Conv2d::Conv2d(size_t filters, size_t k, unsigned seed)
-    : W_(Tensor::randn({filters, k, k}, seed) * std::sqrt(2.0f / static_cast<float>(k * k))),
+// make the filters random (He initialization: each output adds up channels × k × k inputs) and b zero, both tracked
+Conv2d::Conv2d(size_t channels, size_t filters, size_t k, unsigned seed)
+    : W_(Tensor::randn({filters, channels, k, k}, seed) * std::sqrt(2.0f / static_cast<float>(channels * k * k))),
       b_(Tensor::zeros({filters})) {
 
     W_.set_requires_grad(true);

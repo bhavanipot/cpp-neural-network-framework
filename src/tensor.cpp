@@ -485,13 +485,18 @@ static void blame_scalar_div(TensorImpl& t) {
 
 //relu(x): positive numbers passed straight through, so they get the blame;
 //negative numbers were flattened to 0, so nudging them changes nothing
+//no if: multiplying by keep (1 or 0) stops the cpu guessing wrong at every number
+//(signs are random, so it guesses wrong about half the time), about 20x faster
 static void blame_relu(TensorImpl& t) {
     TensorImpl& a = *t.parents[0];
-    std::vector<float> a_nums = values_of(a);
+    const float* out = t.storage->data() + t.offset;  //relu's results: above 0 exactly where the input was
+    const float* blame = t.grad.data();
+    float* a_grad = a.grad.data();
+    size_t count = t.grad.size();
 
-    for (size_t i = 0; i < t.grad.size(); ++i) {
-        if (a_nums[i] > 0.0f)
-            a.grad[i] += t.grad[i];
+    for (size_t i = 0; i < count; ++i) {
+        float keep = out[i] > 0.0f ? 1.0f : 0.0f;
+        a_grad[i] += blame[i] * keep;
     }
 }
 
@@ -646,9 +651,15 @@ static void blame_matmul(TensorImpl& t) {
 //loop then walks along a row (24 numbers in order) instead of over a 5-number filter row,
 //which reads memory in order and lets the compiler use SIMD (about 4x faster)
 
+//every helper has a channel loop c: filter f has one k × k grid per channel, each grid slides
+//over its own channel, and all the channels add into the same map
+//x[b][c][r][col] is at ((b * channels + c) * height + r) * width + col
+//w[f][c][i][j] is at ((f * channels + c) * k + i) * k + j
+
 //pictures b_start to b_end of conv2d
 static void conv2d_pictures(const float* x_nums, const float* w_nums, const float* bias_nums,
-                            float* result_nums, size_t filters, size_t height, size_t width, size_t k,
+                            float* result_nums, size_t channels, size_t filters,
+                            size_t height, size_t width, size_t k,
                             size_t b_start, size_t b_end) {
     size_t out_h = height - k + 1;
     size_t out_w = width - k + 1;
@@ -662,13 +673,15 @@ static void conv2d_pictures(const float* x_nums, const float* w_nums, const floa
                 }
             }
 
-            for (size_t i = 0; i < k; ++i) {
-                for (size_t j = 0; j < k; ++j) {
-                    float w_value = w_nums[(f * k + i) * k + j];
-                    for (size_t row = 0; row < out_h; ++row) {
-                        for (size_t col = 0; col < out_w; ++col) {
-                            result_nums[((b * filters + f) * out_h + row) * out_w + col] +=
-                                w_value * x_nums[(b * height + row + i) * width + col + j];
+            for (size_t c = 0; c < channels; ++c) {
+                for (size_t i = 0; i < k; ++i) {
+                    for (size_t j = 0; j < k; ++j) {
+                        float w_value = w_nums[((f * channels + c) * k + i) * k + j];
+                        for (size_t row = 0; row < out_h; ++row) {
+                            for (size_t col = 0; col < out_w; ++col) {
+                                result_nums[((b * filters + f) * out_h + row) * out_w + col] +=
+                                    w_value * x_nums[((b * channels + c) * height + row + i) * width + col + j];
+                            }
                         }
                     }
                 }
@@ -681,23 +694,26 @@ static void conv2d_pictures(const float* x_nums, const float* w_nums, const floa
 //split by filter, not picture: every picture adds into the same filter blame,
 //so splitting by picture would have threads writing the same numbers
 static void conv2d_filter_blame(const float* x_nums, const float* blame, float* w_grad,
-                                size_t batch, size_t filters, size_t height, size_t width, size_t k,
+                                size_t batch, size_t channels, size_t filters,
+                                size_t height, size_t width, size_t k,
                                 size_t f_start, size_t f_end) {
     size_t out_h = height - k + 1;
     size_t out_w = width - k + 1;
 
     for (size_t f = f_start; f < f_end; ++f) {
         for (size_t b = 0; b < batch; ++b) {
-            for (size_t i = 0; i < k; ++i) {
-                for (size_t j = 0; j < k; ++j) {
-                    float total = 0.0f;
-                    for (size_t row = 0; row < out_h; ++row) {
-                        for (size_t col = 0; col < out_w; ++col) {
-                            total += blame[((b * filters + f) * out_h + row) * out_w + col]
-                                   * x_nums[(b * height + row + i) * width + col + j];
+            for (size_t c = 0; c < channels; ++c) {
+                for (size_t i = 0; i < k; ++i) {
+                    for (size_t j = 0; j < k; ++j) {
+                        float total = 0.0f;
+                        for (size_t row = 0; row < out_h; ++row) {
+                            for (size_t col = 0; col < out_w; ++col) {
+                                total += blame[((b * filters + f) * out_h + row) * out_w + col]
+                                       * x_nums[((b * channels + c) * height + row + i) * width + col + j];
+                            }
                         }
+                        w_grad[((f * channels + c) * k + i) * k + j] += total;
                     }
-                    w_grad[(f * k + i) * k + j] += total;
                 }
             }
         }
@@ -706,20 +722,23 @@ static void conv2d_filter_blame(const float* x_nums, const float* blame, float* 
 
 //picture blame for pictures b_start to b_end: each thread writes only its own pictures' blame
 static void conv2d_picture_blame(const float* w_nums, const float* blame, float* x_grad,
-                                 size_t filters, size_t height, size_t width, size_t k,
+                                 size_t channels, size_t filters,
+                                 size_t height, size_t width, size_t k,
                                  size_t b_start, size_t b_end) {
     size_t out_h = height - k + 1;
     size_t out_w = width - k + 1;
 
     for (size_t b = b_start; b < b_end; ++b) {
         for (size_t f = 0; f < filters; ++f) {
-            for (size_t i = 0; i < k; ++i) {
-                for (size_t j = 0; j < k; ++j) {
-                    float w_value = w_nums[(f * k + i) * k + j];
-                    for (size_t row = 0; row < out_h; ++row) {
-                        for (size_t col = 0; col < out_w; ++col) {
-                            x_grad[(b * height + row + i) * width + col + j] +=
-                                blame[((b * filters + f) * out_h + row) * out_w + col] * w_value;
+            for (size_t c = 0; c < channels; ++c) {
+                for (size_t i = 0; i < k; ++i) {
+                    for (size_t j = 0; j < k; ++j) {
+                        float w_value = w_nums[((f * channels + c) * k + i) * k + j];
+                        for (size_t row = 0; row < out_h; ++row) {
+                            for (size_t col = 0; col < out_w; ++col) {
+                                x_grad[((b * channels + c) * height + row + i) * width + col + j] +=
+                                    blame[((b * filters + f) * out_h + row) * out_w + col] * w_value;
+                            }
                         }
                     }
                 }
@@ -728,7 +747,7 @@ static void conv2d_picture_blame(const float* w_nums, const float* blame, float*
     }
 }
 
-//conv2d: each output added up pixel × filter number over its k × k patch, so
+//conv2d: each output added up pixel × filter number over its k × k patch in every channel, so
 //a filter number's blame gets  arriving blame × the pixel it was multiplied with
 //a pixel's blame gets  arriving blame × the filter number it was multiplied with
 //(added up over every position the filter visited)
@@ -739,16 +758,17 @@ static void blame_conv2d(TensorImpl& t) {
     TensorImpl& bias = *t.parents[2];
 
     size_t batch = x.shape[0];
-    size_t height = x.shape[1];
-    size_t width = x.shape[2];
+    size_t channels = x.shape[1];
+    size_t height = x.shape[2];
+    size_t width = x.shape[3];
     size_t filters = w.shape[0];
-    size_t k = w.shape[1];
+    size_t k = w.shape[2];
     size_t out_h = height - k + 1;
     size_t out_w = width - k + 1;
 
     std::vector<float> x_nums = values_of(x);
     std::vector<float> w_nums = values_of(w);
-    size_t threads = threads_for(batch * filters * out_h * out_w * k * k);
+    size_t threads = threads_for(batch * filters * channels * out_h * out_w * k * k);
 
     //the biases' blame: bias f was added to every number of filter f's maps,
     //so it gets the blame of all of them added up (one quick pass, no threads needed)
@@ -768,7 +788,7 @@ static void blame_conv2d(TensorImpl& t) {
     if (w.requires_grad) {
         if (threads == 1) {
             conv2d_filter_blame(x_nums.data(), t.grad.data(), w.grad.data(),
-                                batch, filters, height, width, k, 0, filters);
+                                batch, channels, filters, height, width, k, 0, filters);
         } else {
             size_t per_thread = (filters + threads - 1) / threads;
             std::vector<std::thread> workers;
@@ -776,7 +796,7 @@ static void blame_conv2d(TensorImpl& t) {
                 size_t start = std::min(filters, n * per_thread);
                 size_t end = std::min(filters, start + per_thread);
                 workers.push_back(std::thread(conv2d_filter_blame, x_nums.data(), t.grad.data(), w.grad.data(),
-                                              batch, filters, height, width, k, start, end));
+                                              batch, channels, filters, height, width, k, start, end));
             }
             for (std::thread& worker : workers) {
                 worker.join();
@@ -788,7 +808,7 @@ static void blame_conv2d(TensorImpl& t) {
     if (x.requires_grad) {
         if (threads == 1) {
             conv2d_picture_blame(w_nums.data(), t.grad.data(), x.grad.data(),
-                                 filters, height, width, k, 0, batch);
+                                 channels, filters, height, width, k, 0, batch);
         } else {
             size_t per_thread = (batch + threads - 1) / threads;
             std::vector<std::thread> workers;
@@ -796,7 +816,7 @@ static void blame_conv2d(TensorImpl& t) {
                 size_t start = std::min(batch, n * per_thread);
                 size_t end = std::min(batch, start + per_thread);
                 workers.push_back(std::thread(conv2d_picture_blame, w_nums.data(), t.grad.data(), x.grad.data(),
-                                              filters, height, width, k, start, end));
+                                              channels, filters, height, width, k, start, end));
             }
             for (std::thread& worker : workers) {
                 worker.join();
@@ -1376,24 +1396,30 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
 }
 
 // 2-D convolution: slide each filter over each picture
-//x {batch, height, width}, w {filters, k, k}, bias {filters} -> {batch, filters, height - k + 1, width - k + 1}
-//out[b][f][row][col] = bias[f] + the k × k patch of x starting at (row, col), dotted with filter f
+//x {batch, channels, height, width}, w {filters, channels, k, k}, bias {filters}
+//  -> {batch, filters, height - k + 1, width - k + 1}
+//out[b][f][row][col] = bias[f] + the k × k patch of every channel of x starting at (row, col),
+//                      dotted with filter f's grid for that channel, all added up
+//channels: 1 for black and white pictures, 3 for colour, or the maps of the conv layer before
+//(a second conv layer reads all 16 stroke maps at once and combines them into shapes)
 //the bias is added here instead of with + afterwards: + would copy it out to every
 //position first, and its blame would work out which bias each position belongs to (slow)
-//one input channel for now (black and white); for colour or stacked conv layers, x becomes
-//{batch, channels, height, width}, w becomes {filters, channels, k, k}, and one more loop
-//adds up over the channels
 Tensor conv2d(const Tensor& x, const Tensor& w, const Tensor& bias) {
 
-    //x is {batch, height, width}, w is {filters, k, k} with square filters, bias is {filters}
-    if (x.shape().size() != 3 || w.shape().size() != 3 || w.shape()[1] != w.shape()[2])
-        throw std::invalid_argument("conv2d: x must be {batch, height, width} and w {filters, k, k}");
+    //x is {batch, channels, height, width}, w is {filters, channels, k, k} with square filters
+    if (x.shape().size() != 4 || w.shape().size() != 4 || w.shape()[2] != w.shape()[3])
+        throw std::invalid_argument("conv2d: x must be {batch, channels, height, width} and w {filters, channels, k, k}");
 
     size_t batch = x.shape()[0];
-    size_t height = x.shape()[1];
-    size_t width = x.shape()[2];
+    size_t channels = x.shape()[1];
+    size_t height = x.shape()[2];
+    size_t width = x.shape()[3];
     size_t filters = w.shape()[0];
-    size_t k = w.shape()[1];
+    size_t k = w.shape()[2];
+
+    //every filter needs one grid for each channel of the picture
+    if (w.shape()[1] != channels)
+        throw std::invalid_argument("conv2d: w must have one grid per channel of x");
 
     //one bias number per filter
     if (bias.shape().size() != 1 || bias.shape()[0] != filters)
@@ -1420,10 +1446,10 @@ Tensor conv2d(const Tensor& x, const Tensor& w, const Tensor& bias) {
 
     //the work is done by conv2d_pictures (above), split by picture across threads:
     //each thread writes only its own pictures' maps
-    size_t threads = threads_for(batch * filters * out_h * out_w * k * k);
+    size_t threads = threads_for(batch * filters * channels * out_h * out_w * k * k);
 
     if (threads == 1) {
-        conv2d_pictures(x_nums, w_nums, bias_nums, result_nums, filters, height, width, k, 0, batch);
+        conv2d_pictures(x_nums, w_nums, bias_nums, result_nums, channels, filters, height, width, k, 0, batch);
     } else {
         size_t per_thread = (batch + threads - 1) / threads;
         std::vector<std::thread> workers;
@@ -1431,7 +1457,7 @@ Tensor conv2d(const Tensor& x, const Tensor& w, const Tensor& bias) {
             size_t start = std::min(batch, n * per_thread);
             size_t end = std::min(batch, start + per_thread);
             workers.push_back(std::thread(conv2d_pictures, x_nums, w_nums, bias_nums, result_nums,
-                                          filters, height, width, k, start, end));
+                                          channels, filters, height, width, k, start, end));
         }
 
         //wait for every thread to finish before using the result

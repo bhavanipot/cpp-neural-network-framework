@@ -380,8 +380,8 @@ int main() {
     nnf::Tensor picture = nnf::Tensor::from_vector({1, 2, 0, 0,
                                                     3, 4, 0, 0,
                                                     0, 0, 5, 6,
-                                                    0, 0, 7, 8}, {1, 4, 4});  // one 4 × 4 picture
-    nnf::Tensor filter = nnf::Tensor::from_vector({1, 0, 0, 1}, {1, 2, 2});   // one 2 × 2 filter
+                                                    0, 0, 7, 8}, {1, 1, 4, 4});  // one 4 × 4 picture, 1 channel
+    nnf::Tensor filter = nnf::Tensor::from_vector({1, 0, 0, 1}, {1, 1, 2, 2});   // one 2 × 2 filter
     filter.set_requires_grad(true);
     nnf::Tensor no_bias = nnf::Tensor::zeros({1});                // one bias per filter, 0 here
     nnf::Tensor maps = nnf::conv2d(picture, filter, no_bias);
@@ -392,6 +392,17 @@ int main() {
     std::cout << pooled.to_string() << "\n";                      // {1,1,2,2}: [5, 4, 7, 9], biggest of each 2 × 2 block
     nnf::sum(maps).backward();
     std::cout << "filter blame: " << filter.grad().to_string() << "\n";  // each filter number's blame = sum of the pixels it touched
+
+    // channels: a filter in a second conv layer reads every stroke map at once and adds them up
+    // H = horizontal strokes, V = vertical strokes of a "7"; the filter wants H at its top-left AND V down its right
+    nnf::Tensor strokes = nnf::Tensor::from_vector({1, 1, 0, 0, 0, 0, 0, 0, 0,      // H map
+                                                    0, 0, 1, 0, 0, 1, 0, 0, 0},     // V map
+                                                   {1, 2, 3, 3});
+    nnf::Tensor corner = nnf::Tensor::from_vector({1, 0, 0, 0,     // grid for H
+                                                   0, 1, 0, 1},    // grid for V
+                                                  {1, 2, 2, 2});
+    nnf::Tensor need_both = nnf::Tensor::from_vector({-2}, {1});   // one stroke alone isn't enough
+    std::cout << nnf::relu(nnf::conv2d(strokes, corner, need_both)).to_string() << "\n";  // [0, 1, 0, 0]: the corner of the 7
 
     // ---- saving and loading weights ----
     std::cout << "--- save and load tests ---\n";
