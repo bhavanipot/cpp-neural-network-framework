@@ -62,10 +62,20 @@ static float accuracy(const MnistCNN& net, const nnf::MnistData& data) {
 
 int main() {
     try {
-        //training set: 60,000 pictures to learn from
-        //test set: 10,000 pictures never used for learning
-        nnf::MnistData train = nnf::load_mnist("data/train-images-idx3-ubyte", "data/train-labels-idx1-ubyte");
+        //three separate sets of pictures:
+        //  training:   55,000 to learn from
+        //  validation:  5,000 taken out of the training file, never learned from; used to make
+        //               decisions (how many epochs, which optimizer, ...) by looking at its score
+        //  test:       10,000 from a separate file, written by different people; checked only
+        //               once, at the very end, so that score stays an honest exam
+        //(choosing whatever scores best on the test set would make the test score a bit too optimistic)
+        nnf::MnistData all_train = nnf::load_mnist("data/train-images-idx3-ubyte", "data/train-labels-idx1-ubyte");
         nnf::MnistData test = nnf::load_mnist("data/t10k-images-idx3-ubyte", "data/t10k-labels-idx1-ubyte");
+
+        //mix them up once (always the same way, seed 0) so both parts get a fair mix of every digit
+        nnf::MnistData mixed = nnf::shuffle(all_train, 0);
+        nnf::MnistData train = nnf::batch(mixed, 0, 55000);           //pictures 0 to 54,999
+        nnf::MnistData validation = nnf::batch(mixed, 55000, 5000);   //pictures 55,000 to 59,999
 
         MnistCNN net;
         //Adam: every weight gets its own step size, so it learns more in fewer epochs than SGD
@@ -80,7 +90,7 @@ int main() {
         size_t batch_size = 64;
 
         //before training: guessing at random, so about 1 in 10 right
-        std::cout << "before training: test accuracy " << accuracy(net, test) << "\n";
+        std::cout << "before training: validation accuracy " << accuracy(net, validation) << "\n";
 
         for (int epoch = 1; epoch <= 5; ++epoch) {
             //time each epoch, to see how fast training is
@@ -92,7 +102,7 @@ int main() {
             //(the test pictures are never moved)
             nnf::MnistData shuffled = nnf::augment(nnf::shuffle(train, epoch), 2, epoch);
 
-            //one epoch = one pass through all 60,000 training pictures, 64 at a time
+            //one epoch = one pass through all 55,000 training pictures, 64 at a time
             for (size_t start = 0; start < train.labels.size(); start += batch_size) {
                 nnf::MnistData b = nnf::batch(shuffled, start, batch_size);
 
@@ -107,8 +117,9 @@ int main() {
 
             std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - epoch_start;
 
-            //after each pass, check on the 10,000 pictures it never learns from
-            std::cout << "after epoch " << epoch << ": test accuracy " << accuracy(net, test)
+            //after each pass, check on the 5,000 validation pictures it never learns from
+            //(this is the score to look at when deciding what to change)
+            std::cout << "after epoch " << epoch << ": validation accuracy " << accuracy(net, validation)
                       << " (" << seconds.count() << " seconds, learning rate " << opt.learning_rate() << ")\n";
 
             if (!learning_its_own_rate) {
@@ -124,6 +135,9 @@ int main() {
                 }
             }
         }
+
+        //the final exam: the 10,000 test pictures, checked only once, after all the decisions are made
+        std::cout << "final test accuracy " << accuracy(net, test) << "\n";
 
         //keep what it learned (a separate file from train_mnist's weights)
         nnf::save_parameters(net.parameters(), "data/mnist_cnn_weights.txt");
