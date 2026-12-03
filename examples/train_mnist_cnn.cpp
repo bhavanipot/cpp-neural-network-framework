@@ -86,8 +86,11 @@ int main() {
             //time each epoch, to see how fast training is
             std::chrono::steady_clock::time_point epoch_start = std::chrono::steady_clock::now();
 
-            //a new random order each epoch, so the batches are different every time
-            nnf::MnistData shuffled = nnf::shuffle(train, epoch);
+            //a new random order each epoch, so the batches are different every time,
+            //and every picture moved by up to 2 pixels (data augmentation), so the network never
+            //sees exactly the same picture twice and has to learn shapes, not pixel positions
+            //(the test pictures are never moved)
+            nnf::MnistData shuffled = nnf::augment(nnf::shuffle(train, epoch), 2, epoch);
 
             //one epoch = one pass through all 60,000 training pictures, 64 at a time
             for (size_t start = 0; start < train.labels.size(); start += batch_size) {

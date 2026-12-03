@@ -105,4 +105,69 @@ MnistData shuffle(const MnistData& data, unsigned seed) {
     return MnistData{Tensor::from_vector(images, {count, pixels}), labels};
 }
 
+//how many pixels across a square picture is: 784 -> 28 (throws if the pictures aren't square)
+static int side_of(const MnistData& data) {
+    size_t pixels = data.images.shape()[1];
+    size_t side = 0;
+    while ((side + 1) * (side + 1) <= pixels) {
+        ++side;
+    }
+    if (side * side != pixels)
+        throw std::invalid_argument("shift: pictures must be square (e.g. 784 = 28 × 28)");
+    return static_cast<int>(side);
+}
+
+//copy one side × side picture moved right by dx and down by dy:
+//new[row][col] = old[row - dy][col - dx], or 0 where that falls outside the picture
+//[1 2 3 / 4 5 6 / 7 8 9] moved right by 1 -> [0 1 2 / 0 4 5 / 0 7 8]
+static void shift_picture(const float* old_pixels, float* new_pixels, int side, int dx, int dy) {
+    for (int row = 0; row < side; ++row) {
+        for (int col = 0; col < side; ++col) {
+            int from_row = row - dy;
+            int from_col = col - dx;
+            if (from_row >= 0 && from_row < side && from_col >= 0 && from_col < side)
+                new_pixels[row * side + col] = old_pixels[from_row * side + from_col];
+            else
+                new_pixels[row * side + col] = 0.0f;  //the empty edge
+        }
+    }
+}
+
+// move every picture by the same amount
+MnistData shift(const MnistData& data, int dx, int dy) {
+    int side = side_of(data);
+    size_t count = data.labels.size();
+    size_t pixels = data.images.shape()[1];
+
+    std::vector<float> images(count * pixels);
+    const float* old_images = data.images.data();
+    for (size_t i = 0; i < count; ++i) {
+        shift_picture(old_images + i * pixels, images.data() + i * pixels, side, dx, dy);
+    }
+
+    return MnistData{Tensor::from_vector(images, {count, pixels}), data.labels};
+}
+
+// move each picture by its own random amount (MNIST digits have about 4 blank pixels
+// around them, so a shift of up to 2 never cuts off any ink)
+MnistData augment(const MnistData& data, int max_shift, unsigned seed) {
+    int side = side_of(data);
+    size_t count = data.labels.size();
+    size_t pixels = data.images.shape()[1];
+
+    //random whole numbers from -max_shift to +max_shift, e.g. -2, -1, 0, 1, 2
+    std::mt19937 generator(seed);
+    std::uniform_int_distribution<int> amount(-max_shift, max_shift);
+
+    std::vector<float> images(count * pixels);
+    const float* old_images = data.images.data();
+    for (size_t i = 0; i < count; ++i) {
+        int dx = amount(generator);
+        int dy = amount(generator);
+        shift_picture(old_images + i * pixels, images.data() + i * pixels, side, dx, dy);
+    }
+
+    return MnistData{Tensor::from_vector(images, {count, pixels}), data.labels};
+}
+
 }  // namespace nnf

@@ -105,10 +105,103 @@ static void test_shuffle() {
     }
 }
 
+static void test_shift() {
+    //one 3 × 3 picture: [1 2 3 / 4 5 6 / 7 8 9], answer 5
+    nnf::MnistData data{Tensor::from_vector({1, 2, 3, 4, 5, 6, 7, 8, 9}, {1, 9}), {5}};
+
+    //right by 1: every number moves one column right, the left column becomes 0
+    check_tensor("shift right 1", nnf::shift(data, 1, 0).images, {1, 9}, {0, 1, 2, 0, 4, 5, 0, 7, 8});
+
+    //up by 1: every number moves one row up, the bottom row becomes 0
+    check_tensor("shift up 1", nnf::shift(data, 0, -1).images, {1, 9}, {4, 5, 6, 7, 8, 9, 0, 0, 0});
+
+    //right 1 and down 1 together
+    check_tensor("shift right 1, down 1", nnf::shift(data, 1, 1).images, {1, 9}, {0, 0, 0, 0, 1, 2, 0, 4, 5});
+
+    //no shift: unchanged
+    check_tensor("shift 0, 0", nnf::shift(data, 0, 0).images, {1, 9}, {1, 2, 3, 4, 5, 6, 7, 8, 9});
+
+    //the answer stays the same
+    check_number("shift keeps the answer", nnf::shift(data, 1, 0).labels[0], 5.0f);
+
+    //pictures that aren't square can't be shifted
+    try {
+        nnf::shift(nnf::MnistData{Tensor::zeros({1, 10}), {0}}, 1, 0);
+        fail("shift with 10-pixel pictures should throw");
+    } catch (const std::invalid_argument&) {}
+}
+
+static void test_augment() {
+    //20 copies of [1 2 3 / 4 5 6 / 7 8 9], answers 0 to 19
+    std::vector<float> pixels;
+    std::vector<size_t> answers;
+    for (size_t i = 0; i < 20; ++i) {
+        for (int p = 1; p <= 9; ++p) {
+            pixels.push_back(static_cast<float>(p));
+        }
+        answers.push_back(i);
+    }
+    nnf::MnistData data{Tensor::from_vector(pixels, {20, 9}), answers};
+    nnf::MnistData moved = nnf::augment(data, 1, 7);
+
+    //every answer stays with its picture, in the same order
+    for (size_t i = 0; i < 20; ++i) {
+        check_number("augment keeps the answers", moved.labels[i], static_cast<float>(i));
+    }
+
+    //the middle pixel (5) moves somewhere, so different pictures get different shifts:
+    //count how many pictures were moved at all (with 9 possible shifts, almost all of 20 should be)
+    size_t changed = 0;
+    for (size_t i = 0; i < 20; ++i) {
+        if (moved.images.data()[i * 9 + 4] != 5.0f)
+            ++changed;
+    }
+    if (changed == 0)
+        fail("augment should move the pictures");
+
+    //each picture is one of the 9 possible shifts of the original (nothing else)
+    for (size_t i = 0; i < 20; ++i) {
+        bool found = false;
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                nnf::MnistData one{Tensor::from_vector({1, 2, 3, 4, 5, 6, 7, 8, 9}, {1, 9}), {0}};
+                nnf::MnistData expected = nnf::shift(one, dx, dy);
+                bool same = true;
+                for (size_t p = 0; p < 9; ++p) {
+                    if (moved.images.data()[i * 9 + p] != expected.images.data()[p])
+                        same = false;
+                }
+                if (same)
+                    found = true;
+            }
+        }
+        if (!found)
+            fail("augment should only shift pictures, nothing else");
+    }
+
+    //the same seed gives the same shifts; a different seed gives different ones
+    nnf::MnistData again = nnf::augment(data, 1, 7);
+    nnf::MnistData other = nnf::augment(data, 1, 8);
+    bool all_same = true;
+    bool any_different = false;
+    for (size_t i = 0; i < 20 * 9; ++i) {
+        if (again.images.data()[i] != moved.images.data()[i])
+            all_same = false;
+        if (other.images.data()[i] != moved.images.data()[i])
+            any_different = true;
+    }
+    if (!all_same)
+        fail("augment with the same seed should give the same shifts");
+    if (!any_different)
+        fail("augment with a different seed should give different shifts");
+}
+
 int main() {
     test_load_mnist();
     test_batch();
     test_bad_files();
     test_shuffle();
+    test_shift();
+    test_augment();
     return report();
 }

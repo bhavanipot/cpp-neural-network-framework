@@ -398,6 +398,16 @@ int main() {
 
         nnf::MnistData few = nnf::batch(digits, 0, 64);
         std::cout << "a batch: " << few.images.shape()[0] << " pictures\n";  // 64
+
+        //data augmentation: the same 7 moved 2 right and 2 down, still clearly a 7
+        nnf::MnistData moved = nnf::shift(nnf::batch(digits, 0, 1), 2, 2);
+        std::cout << "shifted 2 right, 2 down (answer still " << moved.labels[0] << "):\n";
+        for (size_t row = 0; row < 28; ++row) {
+            for (size_t col = 0; col < 28; ++col) {
+                std::cout << (moved.images.data()[row * 28 + col] > 0.5f ? "# " : ". ");
+            }
+            std::cout << "\n";
+        }
     } catch (const std::runtime_error& e) {
         std::cout << "skipped: " << e.what() << " (run scripts/download_mnist.sh)\n";
     }

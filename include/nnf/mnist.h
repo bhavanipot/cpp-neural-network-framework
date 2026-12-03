@@ -21,4 +21,14 @@ MnistData batch(const MnistData& data, size_t start, size_t count);
 //the same seed always gives the same order, so results can be repeated
 MnistData shuffle(const MnistData& data, unsigned seed);
 
+//move every picture right by dx and down by dy (negative = left or up); the empty edge becomes 0
+//pictures must be square, e.g. 784 pixels = 28 × 28
+MnistData shift(const MnistData& data, int dx, int dy);
+
+//data augmentation: move each picture by its own random amount, from -max_shift to +max_shift
+//pixels across and down, so the network never sees exactly the same picture twice and can't
+//memorise pixel positions. the answers stay the same (a shifted 7 is still a 7).
+//only for training: the test pictures are never changed
+MnistData augment(const MnistData& data, int max_shift, unsigned seed);
+
 }  // namespace nnf
