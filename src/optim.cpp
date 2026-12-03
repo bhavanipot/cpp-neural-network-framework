@@ -42,9 +42,9 @@ void SGD::step() {
     }
 }
 
-// remember the weights and the learning rate, and start every m and v at 0
-Adam::Adam(const std::vector<Tensor>& params, float learning_rate)
-    : params_(params), learning_rate_(learning_rate) {
+// remember the weights and the learning rates, and start every m, v and last direction at 0
+Adam::Adam(const std::vector<Tensor>& params, float learning_rate, float hyper_rate)
+    : params_(params), learning_rate_(learning_rate), hyper_rate_(hyper_rate) {
 
     for (const Tensor& p : params_) {
         //every weight needs a blame box, or step() would have nothing to read
@@ -54,6 +54,7 @@ Adam::Adam(const std::vector<Tensor>& params, float learning_rate)
         //one m and one v for every number in this weight
         m_.push_back(std::vector<float>(p.numel(), 0.0f));
         v_.push_back(std::vector<float>(p.numel(), 0.0f));
+        last_dir_.push_back(std::vector<float>(p.numel(), 0.0f));
     }
 }
 
@@ -73,6 +74,29 @@ void Adam::zero_grad() {
 //steps they are too small; dividing by (1 - 0.9ᵗ) and (1 - 0.999ᵗ) fixes that exactly,
 //and fades to dividing by 1 as t grows
 void Adam::step() {
+    //hypergradient: does the blame now agree with the last step's direction?
+    //agreement = blame × last direction, added up over every number of every weight
+    //positive (agree): the last steps were too timid, so raise the learning rate
+    //negative (disagree): they overshot, so lower it
+    //(this is gradient descent on the learning rate: -agreement is the learning rate's blame)
+    if (hyper_rate_ > 0.0f) {
+        float agreement = 0.0f;
+        for (size_t n = 0; n < params_.size(); ++n) {
+            Tensor blame = params_[n].grad();
+            const float* blame_nums = blame.data();
+            const float* last = last_dir_[n].data();
+            size_t count = params_[n].numel();
+            for (size_t i = 0; i < count; ++i) {
+                agreement += blame_nums[i] * last[i];
+            }
+        }
+        learning_rate_ += hyper_rate_ * agreement;
+
+        //a negative learning rate would walk uphill (not in the paper, a safety stop)
+        if (learning_rate_ < 0.0f)
+            learning_rate_ = 0.0f;
+    }
+
     t_ += 1;
     float fix1 = 1.0f - std::pow(beta1_, static_cast<float>(t_));
     float fix2 = 1.0f - std::pow(beta2_, static_cast<float>(t_));
@@ -85,6 +109,7 @@ void Adam::step() {
         const float* blame_nums = blame.data();
         float* m = m_[n].data();
         float* v = v_[n].data();
+        float* last = last_dir_[n].data();
         size_t count = params_[n].numel();
 
         for (size_t i = 0; i < count; ++i) {
@@ -92,7 +117,9 @@ void Adam::step() {
             v[i] = beta2_ * v[i] + (1.0f - beta2_) * blame_nums[i] * blame_nums[i];
             float m_hat = m[i] / fix1;
             float v_hat = v[i] / fix2;
-            weights[i] -= learning_rate_ * m_hat / (std::sqrt(v_hat) + epsilon_);
+            float direction = m_hat / (std::sqrt(v_hat) + epsilon_);  //about ±1
+            weights[i] -= learning_rate_ * direction;
+            last[i] = direction;  //kept for next step's hypergradient check
         }
     }
 }

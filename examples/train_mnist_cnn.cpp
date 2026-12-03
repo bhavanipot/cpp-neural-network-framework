@@ -70,7 +70,13 @@ int main() {
         MnistCNN net;
         //Adam: every weight gets its own step size, so it learns more in fewer epochs than SGD
         //(0.001 is the usual learning rate for Adam: each weight moves about this much per step)
-        nnf::Adam opt(net.parameters(), 0.001f);
+        //the learning rate is controlled in two phases:
+        //  1. halve it after every epoch: big steps learn fast, smaller steps settle instead of hopping
+        //  2. once it reaches switch_point, the hypergradient takes over and it learns its own rate
+        float learning_rate = 0.001f;
+        float switch_point = 0.00025f;
+        bool learning_its_own_rate = false;
+        nnf::Adam opt(net.parameters(), learning_rate);  //hypergradient off at first
         size_t batch_size = 64;
 
         //before training: guessing at random, so about 1 in 10 right
@@ -100,7 +106,20 @@ int main() {
 
             //after each pass, check on the 10,000 pictures it never learns from
             std::cout << "after epoch " << epoch << ": test accuracy " << accuracy(net, test)
-                      << " (" << seconds.count() << " seconds)\n";
+                      << " (" << seconds.count() << " seconds, learning rate " << opt.learning_rate() << ")\n";
+
+            if (!learning_its_own_rate) {
+                //phase 1: halve the learning rate for the next epoch
+                learning_rate = learning_rate * 0.5f;
+                opt.set_learning_rate(learning_rate);
+
+                //phase 2: once it's small enough, let it learn its own rate from here
+                if (learning_rate <= switch_point) {
+                    opt.set_hyper_rate(1e-7f);
+                    learning_its_own_rate = true;
+                    std::cout << "the learning rate now learns by itself (hypergradient on)\n";
+                }
+            }
         }
 
         //keep what it learned (a separate file from train_mnist's weights)

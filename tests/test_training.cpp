@@ -68,6 +68,75 @@ static void test_adam() {
     } catch (const std::invalid_argument&) {}
 }
 
+static void test_adam_learning_rate() {
+    //set_learning_rate: step 1 with 0.1 (3 -> 2.9), then 0.01 with the same blame (2.9 -> 2.89)
+    Tensor w = Tensor::from_vector({3}, {1});
+    w.set_requires_grad(true);
+    nnf::Adam opt({w}, 0.1f);
+    opt.zero_grad();
+    (w * 2.0f).backward();
+    opt.step();
+    opt.set_learning_rate(0.01f);
+    opt.zero_grad();
+    (w * 2.0f).backward();
+    opt.step();
+    check_number("set_learning_rate is used", w.data()[0], 2.89f, 1e-5f);
+    check_number("learning_rate reads it back", opt.learning_rate(), 0.01f, 1e-9f);
+
+    //hypergradient on (hyper rate 0.01): step 1's direction is +1 (no change yet, nothing to compare)
+    //step 2, the same blame +2 agrees: agreement = 2 × 1 = 2, learning rate 0.1 + 0.01 × 2 = 0.12
+    //and the weight moves by 0.12: 2.9 -> 2.78
+    Tensor agree = Tensor::from_vector({3}, {1});
+    agree.set_requires_grad(true);
+    nnf::Adam agree_opt({agree}, 0.1f, 0.01f);
+    agree_opt.zero_grad();
+    (agree * 2.0f).backward();
+    agree_opt.step();
+    check_number("hypergradient: first step unchanged", agree_opt.learning_rate(), 0.1f, 1e-6f);
+    agree_opt.zero_grad();
+    (agree * 2.0f).backward();
+    agree_opt.step();
+    check_number("hypergradient: agreeing blame raises the rate", agree_opt.learning_rate(), 0.12f, 1e-6f);
+    check_number("hypergradient: the raised rate is used", agree.data()[0], 2.78f, 1e-5f);
+
+    //step 2 with the opposite blame -2 disagrees: agreement = -2, learning rate 0.1 - 0.02 = 0.08
+    Tensor flip = Tensor::from_vector({3}, {1});
+    flip.set_requires_grad(true);
+    nnf::Adam flip_opt({flip}, 0.1f, 0.01f);
+    flip_opt.zero_grad();
+    (flip * 2.0f).backward();
+    flip_opt.step();
+    flip_opt.zero_grad();
+    (flip * -2.0f).backward();
+    flip_opt.step();
+    check_number("hypergradient: disagreeing blame lowers the rate", flip_opt.learning_rate(), 0.08f, 1e-6f);
+
+    //it never goes below 0: a huge hyper rate with disagreeing blame would make it negative
+    Tensor stop = Tensor::from_vector({3}, {1});
+    stop.set_requires_grad(true);
+    nnf::Adam stop_opt({stop}, 0.1f, 10.0f);
+    stop_opt.zero_grad();
+    (stop * 2.0f).backward();
+    stop_opt.step();
+    stop_opt.zero_grad();
+    (stop * -2.0f).backward();
+    stop_opt.step();
+    check_number("hypergradient: never below 0", stop_opt.learning_rate(), 0.0f, 0.0f);
+
+    //turned on later with set_hyper_rate: off for step 1, on for step 2
+    Tensor later = Tensor::from_vector({3}, {1});
+    later.set_requires_grad(true);
+    nnf::Adam later_opt({later}, 0.1f);
+    later_opt.zero_grad();
+    (later * 2.0f).backward();
+    later_opt.step();
+    later_opt.set_hyper_rate(0.01f);
+    later_opt.zero_grad();
+    (later * 2.0f).backward();
+    later_opt.step();
+    check_number("set_hyper_rate turns it on", later_opt.learning_rate(), 0.12f, 1e-6f);
+}
+
 static void test_adam_learns_a_line() {
     //the same line as test_learns_a_line, y = 2x + 1, trained with Adam instead
     Tensor x = Tensor::from_vector({-2, -1, 0, 1, 2, 3}, {6});
@@ -195,6 +264,7 @@ static void test_learns_a_circle() {
 int main() {
     test_sgd();
     test_adam();
+    test_adam_learning_rate();
     test_adam_learns_a_line();
     test_learns_a_line();
     test_learns_a_circle();

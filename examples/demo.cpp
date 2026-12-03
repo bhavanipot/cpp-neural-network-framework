@@ -345,6 +345,19 @@ int main() {
     std::cout << "SGD:  " << sgd_w.to_string() << "\n";           // [2.9999], moved 0.0001
     std::cout << "Adam: " << adam_w.to_string() << "\n";          // [2.9], moved 0.1
 
+    // hypergradient: the learning rate learns too. blame that keeps agreeing raises it,
+    // then a flipped blame (an overshoot) lowers it
+    nnf::Tensor hw = nnf::Tensor::from_vector({3}, {1});
+    hw.set_requires_grad(true);
+    nnf::Adam hyper_opt({hw}, 0.1f, 0.01f);                       // learning rate 0.1, hyper rate 0.01
+    float blames[] = {2, 2, 2, -2};
+    for (float g : blames) {
+        hyper_opt.zero_grad();
+        (hw * g).backward();
+        hyper_opt.step();
+        std::cout << "blame " << g << " -> learning rate " << hyper_opt.learning_rate() << "\n";  // 0.1, 0.12, 0.14, then down
+    }
+
     // ---- linear layer ----
     std::cout << "--- linear layer tests ---\n";
     nnf::Linear layer(3, 2);                                   // 3 inputs -> 2 outputs
