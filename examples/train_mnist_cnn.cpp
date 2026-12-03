@@ -68,7 +68,9 @@ int main() {
         nnf::MnistData test = nnf::load_mnist("data/t10k-images-idx3-ubyte", "data/t10k-labels-idx1-ubyte");
 
         MnistCNN net;
-        nnf::SGD opt(net.parameters(), 0.1f);
+        //Adam: every weight gets its own step size, so it learns more in fewer epochs than SGD
+        //(0.001 is the usual learning rate for Adam: each weight moves about this much per step)
+        nnf::Adam opt(net.parameters(), 0.001f);
         size_t batch_size = 64;
 
         //before training: guessing at random, so about 1 in 10 right

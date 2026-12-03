@@ -331,6 +331,20 @@ int main() {
     opt.step();                                                   // w = 3 - 0.1 × 6
     std::cout << "w after one step: " << ow.to_string() << "\n";  // [2.4]
 
+    // SGD vs Adam with a tiny blame (0.001): SGD barely moves, Adam takes a full step of about 0.1
+    nnf::Tensor sgd_w = nnf::Tensor::from_vector({3}, {1});
+    nnf::Tensor adam_w = nnf::Tensor::from_vector({3}, {1});
+    sgd_w.set_requires_grad(true);
+    adam_w.set_requires_grad(true);
+    nnf::SGD sgd_opt({sgd_w}, 0.1f);
+    nnf::Adam adam_opt({adam_w}, 0.1f);
+    (sgd_w * 0.001f).backward();                                  // blame 0.001
+    (adam_w * 0.001f).backward();
+    sgd_opt.step();
+    adam_opt.step();
+    std::cout << "SGD:  " << sgd_w.to_string() << "\n";           // [2.9999], moved 0.0001
+    std::cout << "Adam: " << adam_w.to_string() << "\n";          // [2.9], moved 0.1
+
     // ---- linear layer ----
     std::cout << "--- linear layer tests ---\n";
     nnf::Linear layer(3, 2);                                   // 3 inputs -> 2 outputs

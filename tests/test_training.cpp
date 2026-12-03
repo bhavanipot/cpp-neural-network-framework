@@ -29,6 +29,67 @@ static void test_sgd() {
     } catch (const std::invalid_argument&) {}
 }
 
+static void test_adam() {
+    //one step with blame 2 (from w × 2), learning rate 0.1:
+    //m = 0.1 × 2 = 0.2, m̂ = 0.2 / 0.1 = 2;  v = 0.001 × 4 = 0.004, v̂ = 0.004 / 0.001 = 4
+    //step = 0.1 × 2 / √4 = 0.1, so w goes 3 -> 2.9
+    Tensor w = Tensor::from_vector({3}, {1});
+    w.set_requires_grad(true);
+    nnf::Adam opt({w}, 0.1f);
+    opt.zero_grad();
+    (w * 2.0f).backward();
+    opt.step();
+    check_number("one Adam step", w.data()[0], 2.9f, 1e-5f);
+
+    //the same blame again: m̂ and v̂ stay 2 and 4, so the step stays 0.1 (2.9 -> 2.8)
+    opt.zero_grad();
+    (w * 2.0f).backward();
+    opt.step();
+    check_number("steady blame, steady step", w.data()[0], 2.8f, 1e-5f);
+
+    //a tiny blame (0.001) still gets a full step of about 0.1;
+    //SGD would only move it by 0.1 × 0.001 = 0.0001
+    Tensor tiny = Tensor::from_vector({3}, {1});
+    tiny.set_requires_grad(true);
+    nnf::Adam tiny_opt({tiny}, 0.1f);
+    tiny_opt.zero_grad();
+    (tiny * 0.001f).backward();
+    tiny_opt.step();
+    check_number("tiny blame, full step", tiny.data()[0], 2.9f, 1e-4f);
+
+    //zero_grad clears the blame
+    opt.zero_grad();
+    check_tensor("Adam zero_grad", w.grad(), {1}, {0});
+
+    //an untracked weight is refused
+    try {
+        nnf::Adam bad({Tensor::zeros({1})}, 0.1f);
+        fail("Adam with an untracked weight should throw");
+    } catch (const std::invalid_argument&) {}
+}
+
+static void test_adam_learns_a_line() {
+    //the same line as test_learns_a_line, y = 2x + 1, trained with Adam instead
+    Tensor x = Tensor::from_vector({-2, -1, 0, 1, 2, 3}, {6});
+    Tensor y = x * 2.0f + 1.0f;
+
+    Tensor w = Tensor::zeros({1});
+    Tensor b = Tensor::zeros({1});
+    w.set_requires_grad(true);
+    b.set_requires_grad(true);
+    nnf::Adam opt({w, b}, 0.1f);
+
+    for (int step = 0; step < 300; ++step) {
+        opt.zero_grad();
+        Tensor diff = x * w + b - y;
+        nnf::mean(diff * diff).backward();
+        opt.step();
+    }
+
+    check_number("Adam learned w", w.data()[0], 2.0f, 0.01f);
+    check_number("Adam learned b", b.data()[0], 1.0f, 0.01f);
+}
+
 static void test_learns_a_line() {
     //the examples: inputs x and the right answers y = 2x + 1
     Tensor x = Tensor::from_vector({-2, -1, 0, 1, 2, 3}, {6});
@@ -133,6 +194,8 @@ static void test_learns_a_circle() {
 
 int main() {
     test_sgd();
+    test_adam();
+    test_adam_learns_a_line();
     test_learns_a_line();
     test_learns_a_circle();
     return report();
