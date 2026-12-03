@@ -92,15 +92,15 @@ int main() {
         //before training: guessing at random, so about 1 in 10 right
         std::cout << "before training: validation accuracy " << accuracy(net, validation) << "\n";
 
-        for (int epoch = 1; epoch <= 5; ++epoch) {
+        //10 epochs, chosen on validation: 98.6% after 5, 98.8% after 10
+        for (int epoch = 1; epoch <= 10; ++epoch) {
             //time each epoch, to see how fast training is
             std::chrono::steady_clock::time_point epoch_start = std::chrono::steady_clock::now();
 
-            //a new random order each epoch, so the batches are different every time,
-            //and every picture moved by up to 2 pixels (data augmentation), so the network never
-            //sees exactly the same picture twice and has to learn shapes, not pixel positions
-            //(the test pictures are never moved)
-            nnf::MnistData shuffled = nnf::augment(nnf::shuffle(train, epoch), 2, epoch);
+            //a new random order each epoch, so the batches are different every time
+            //(data augmentation, nnf::augment(shuffled, 2, epoch), was tried and tied on
+            //validation, 98.70% vs 98.76% without, so it's left out to keep things simple)
+            nnf::MnistData shuffled = nnf::shuffle(train, epoch);
 
             //one epoch = one pass through all 55,000 training pictures, 64 at a time
             for (size_t start = 0; start < train.labels.size(); start += batch_size) {

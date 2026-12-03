@@ -20,6 +20,7 @@ to explore how fast training can be on ordinary, CPU-only hardware.
 - [x] Tensors
 - [x] Autograd
 - [x] Training (layers, optimizers, MNIST)
+- [x] Convolutional layers
 - [ ] Fast CPU kernels (cache blocking, threads, SIMD)
 
 ## Results
@@ -29,11 +30,16 @@ after three epochs of training. With cache-friendly loop ordering and multithrea
 multiplication, one epoch over the 60,000 training images takes **~0.7 s** on an Apple M2 CPU,
 down from ~14 s with the naive implementation (a ~20× speed-up).
 
+A convolutional network with two convolution layers reaches **98.9% test accuracy** after ten
+epochs of training with the Adam optimizer. Computing convolution as a matrix multiplication
+(im2col) brings one epoch down to **~10 s**, from ~22 s.
+
 ## Next steps
 
 **Improving MNIST accuracy**
-- [ ] Longer training, wider networks, and the Adam optimizer
-- [ ] Convolutional layers that exploit the spatial structure of images, targeting 99%+
+- [x] Longer training and the Adam optimizer
+- [x] Convolutional layers that exploit the spatial structure of images
+- [ ] Past 99%
 
 **Real-time heart rhythm monitoring**
 
