@@ -5,6 +5,7 @@
 #include "nnf/losses.h"
 #include "nnf/mnist.h"
 #include "nnf/save.h"
+#include "nnf/ecg.h"
 #include <cstdio>   //std::remove
 
 int main() {
@@ -410,6 +411,18 @@ int main() {
         }
     } catch (const std::runtime_error& e) {
         std::cout << "skipped: " << e.what() << " (run scripts/download_mnist.sh)\n";
+    }
+
+    // ---- ecg (MIT-BIH) ----
+    std::cout << "--- ecg tests ---\n";
+    try {
+        nnf::EcgRecord heart = nnf::load_record("data/mitdb/100");
+        std::cout << "recording 100: " << heart.leads.size() << " leads, " << heart.rate
+                  << " per second, " << heart.leads[0].size() << " measurements each\n";  // 2 leads, 360 per second, 650000
+        std::cout << "lead " << heart.lead_names[0] << " starts: " << heart.leads[0][0] << " "
+                  << heart.leads[0][1] << " " << heart.leads[0][2] << " mV\n";             // -0.145 -0.145 -0.145
+    } catch (const std::runtime_error& e) {
+        std::cout << "skipped: " << e.what() << " (run scripts/download_mitdb.sh)\n";
     }
 
     // ---- convolution ----

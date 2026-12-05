@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 project(cpp_neural_network_framework LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 
-add_library(nnf src/tensor.cpp src/optim.cpp src/layers.cpp src/losses.cpp src/mnist.cpp src/save.cpp)
+add_library(nnf src/tensor.cpp src/optim.cpp src/layers.cpp src/losses.cpp src/mnist.cpp src/save.cpp src/ecg.cpp)
 target_include_directories(nnf PUBLIC include)
 
 # matmul splits big multiplies across cores with std::thread
@@ -30,6 +30,9 @@ target_link_libraries(predict_mnist PRIVATE nnf)
 add_executable(bench_matmul examples/bench_matmul.cpp)
 target_link_libraries(bench_matmul PRIVATE nnf)
 
+add_executable(show_ecg examples/show_ecg.cpp)
+target_link_libraries(show_ecg PRIVATE nnf)
+
 # tests: run with ctest --test-dir build
 enable_testing()
 add_executable(test_tensor tests/test_tensor.cpp)
@@ -55,3 +58,7 @@ add_test(NAME mnist_tests COMMAND test_mnist)
 add_executable(test_save tests/test_save.cpp)
 target_link_libraries(test_save PRIVATE nnf)
 add_test(NAME save_tests COMMAND test_save)
+
+add_executable(test_ecg tests/test_ecg.cpp)
+target_link_libraries(test_ecg PRIVATE nnf)
+add_test(NAME ecg_tests COMMAND test_ecg)
