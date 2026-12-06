@@ -5,7 +5,8 @@
 #include <stdexcept>   //std::runtime_error
 #include "nnf/ecg.h"
 
-//ecg recordings from PhysioNet: a header file (.hea) that says how to read the signal file (.dat)
+//ecg recordings from PhysioNet: a header file (.hea) that says how to read the signal file (.dat),
+//and a labels file (.atr) with the cardiologists' marks
 
 namespace nnf {
 
@@ -112,6 +113,126 @@ EcgRecord load_record(const std::string& path) {
     }
 
     return record;
+}
+
+//PhysioNet's letter for each kind of mark, by number: kind 1 is 'N', kind 5 is 'V', kind 8 is 'A', ...
+//(a space means the number isn't used)
+static const std::string symbols = " NLRaVFJASEj/Q~ | sT*D\"=pB^t+u?![]en@xf()r";
+
+// read the labels file (.atr): a list of 2-byte numbers
+//each number = kind × 1024 + gap
+//  kind (top 6 bits) = what the mark is, e.g. 1 = N
+//  gap (bottom 10 bits) = how many measurements since the previous mark
+std::vector<Label> load_labels(const std::string& path) {
+    std::ifstream file(path + ".atr", std::ios::binary);
+    if (!file)
+        throw std::runtime_error("load_labels: can't open " + path + ".atr");
+    std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+
+    std::vector<Label> labels;
+    size_t time = 0;  //the gaps added up = where we are in the recording
+    size_t i = 0;
+    while (i + 1 < bytes.size()) {
+        int word = bytes[i] + bytes[i + 1] * 256;  //the low byte comes first
+        int kind = word / 1024;
+        int gap = word % 1024;
+        i += 2;
+
+        if (word == 0)  //kind 0 and gap 0: the end of the file
+            break;
+
+        if (kind == 63) {
+            //some text follows (e.g. "(N" = normal rhythm starts), gap is its length
+            //it's padded to an even number of bytes; we skip it
+            i += gap + gap % 2;
+            if (i > bytes.size())
+                throw std::runtime_error("load_labels: " + path + ".atr ends in the middle of a text mark");
+            continue;
+        }
+
+        if (kind == 59) {
+            //the gap was too big for 10 bits: the real gap is in the next 4 bytes,
+            //as two 2-byte numbers, the high half first
+            if (i + 4 > bytes.size())
+                throw std::runtime_error("load_labels: " + path + ".atr ends in the middle of a long gap");
+            size_t high = bytes[i] + bytes[i + 1] * 256;
+            size_t low = bytes[i + 2] + bytes[i + 3] * 256;
+            time += high * 65536 + low;
+            i += 4;
+            continue;
+        }
+
+        if (kind >= 60)  //60, 61, 62: extra details about the next mark, which we don't need
+            continue;
+
+        //a real mark: move forward by the gap and save it
+        time += gap;
+        char symbol = kind < static_cast<int>(symbols.size()) ? symbols[kind] : ' ';
+        labels.push_back({time, symbol});
+    }
+
+    return labels;
+}
+
+int aami_class(char symbol) {
+    std::string n = "NLRej";
+    std::string s = "AaJS";
+    std::string v = "VE";
+    std::string q = "/fQ";
+    if (n.find(symbol) != std::string::npos) return 0;
+    if (s.find(symbol) != std::string::npos) return 1;
+    if (v.find(symbol) != std::string::npos) return 2;
+    if (symbol == 'F') return 3;
+    if (q.find(symbol) != std::string::npos) return 4;
+    return -1;  //not a beat
+}
+
+// cut out every beat: the label's position says where to copy from
+BeatData load_beats(const std::string& path, size_t before, size_t after) {
+    EcgRecord record = load_record(path);
+    std::vector<Label> labels = load_labels(path);
+
+    //find the MLII lead by its name: it's usually first, but not always (in 114 it's second)
+    size_t lead = record.lead_names.size();
+    for (size_t l = 0; l < record.lead_names.size(); ++l) {
+        if (record.lead_names[l] == "MLII")
+            lead = l;
+    }
+    if (lead == record.lead_names.size())
+        throw std::runtime_error("load_beats: " + path + " has no MLII lead");
+    const std::vector<float>& signal = record.leads[lead];
+
+    size_t width = before + after;
+    std::vector<float> numbers;   //every window, one after another
+    std::vector<size_t> classes;  //the class of each window, in the same order
+
+    for (size_t b = 0; b < labels.size(); ++b) {
+        int group = aami_class(labels[b].symbol);
+        if (group < 0)
+            continue;  //not a beat, e.g. '+'
+
+        size_t peak = labels[b].sample;
+        if (peak < before || peak + after > signal.size())
+            continue;  //too close to the start or end for a full window
+
+        //copy the window: from `before` measurements before the peak, `width` numbers long
+        float total = 0.0f;
+        for (size_t i = 0; i < width; ++i) {
+            float value = signal[peak - before + i];
+            numbers.push_back(value);
+            total += value;
+        }
+
+        //centre it: take away the window's average, so slow drift up and down doesn't matter
+        float average = total / static_cast<float>(width);
+        for (size_t i = 0; i < width; ++i) {
+            numbers[numbers.size() - width + i] -= average;
+        }
+
+        classes.push_back(static_cast<size_t>(group));  //same slot as the window: row i goes with classes[i]
+    }
+
+    return BeatData{Tensor::from_vector(numbers, {classes.size(), width}), classes};
 }
 
 }  // namespace nnf

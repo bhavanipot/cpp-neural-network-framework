@@ -19,7 +19,10 @@ Each recording comes as 3 files:
 
 What we added:
 
-- `scripts/download_mitdb.sh` - downloads all 48 recordings into `data/mitdb/` (about 91 MB)
+- `scripts/download_mitdb.sh` - downloads all 48 recordings into `data/mitdb/` (about 91 MB),
+  straight from PhysioNet: https://physionet.org/files/mitdb/1.0.0/ (e.g. `100.hea` is at
+  https://physionet.org/files/mitdb/1.0.0/100.hea). See the [overview](README.md) for the
+  license and credits.
 - `include/nnf/ecg.h`, `src/ecg.cpp` - `load_record`, which reads a recording into an `EcgRecord`
 - `examples/show_ecg.cpp` - draws 3 seconds of a recording in the terminal
 - `tests/test_ecg.cpp` - tests on a tiny hand-made recording
@@ -98,7 +101,7 @@ Recording 100, first 3 seconds. The tall spikes are heartbeats:
          ##                      ###     ###              ## #    ##             ###
                                                           #                      ##
 
-Recording 208 looks very different: some beats are wide, with a deep dip after them. Step 2's
+Recording 208 looks very different: some beats are wide, with a deep dip after them. [Step 2](02-beat-labels.md)'s
 labels will tell us which beats are abnormal.
 
        #                                                      #

@@ -13,12 +13,14 @@
 //  lead 1:  995, 1024, 1224    -> (raw - 1024) / 200 = -0.145, 0, 1 mV
 //  lead 2: 1011,   -1,  824    ->                     -0.065, -5.125, -1 mV
 //checksums (each lead's raw numbers added up): 995 + 1024 + 1224 = 3243, 1011 - 1 + 824 = 1834
-static void write_tiny_record(const std::string& format, int checksum1, size_t count) {
+//the lead names can be changed, to test finding the MLII lead by name
+static void write_tiny_record(const std::string& format, int checksum1, size_t count,
+                              const std::string& name1 = "MLII", const std::string& name2 = "V5") {
     std::ofstream header("tiny-ecg.hea");
     header << "# a comment line, skipped\n";
     header << "tiny-ecg 2 360 " << count << "\n";
-    header << "tiny-ecg.dat " << format << " 200 11 1024 995 " << checksum1 << " 0 MLII\n";
-    header << "tiny-ecg.dat " << format << " 200 11 1024 1011 1834 0 V5\n";
+    header << "tiny-ecg.dat " << format << " 200 11 1024 995 " << checksum1 << " 0 " << name1 << "\n";
+    header << "tiny-ecg.dat " << format << " 200 11 1024 1011 1834 0 " << name2 << "\n";
 
     //format 212: each pair (A, B) is 3 bytes: A's low 8 bits, then B's top 4 bits and A's top 4 bits, then B's low 8 bits
     //  (995, 1011)  = (0x3E3, 0x3F3) -> E3 33 F3
@@ -83,12 +85,121 @@ static void test_bad_records() {
     } catch (const std::runtime_error&) {}
 }
 
+//write a tiny labels file, worked out by hand. each mark is kind × 1024 + gap, low byte first
+static void write_tiny_labels(bool cut_short) {
+    std::ofstream file("tiny-ecg.atr", std::ios::binary);
+    unsigned char bytes[] = {
+        0x12, 0x70,              // 28 × 1024 + 18  = 0x7012: '+' (rhythm change) at 18
+        0x03, 0xFC,              // 63 × 1024 + 3   = 0xFC03: 3 bytes of text follow...
+        0x28, 0x4E, 0x00, 0x00,  //   "(N" and a 0, plus 1 byte of padding (to make it even)
+        0x3B, 0x04,              //  1 × 1024 + 59  = 0x043B: 'N' at 18 + 59 = 77
+        0x25, 0x15,              //  5 × 1024 + 293 = 0x1525: 'V' at 77 + 293 = 370
+        0x00, 0xEC,              // 59 × 1024 + 0   = 0xEC00: a long gap, in the next 4 bytes:
+        0x01, 0x00, 0xA0, 0x86,  //   high half 0x0001, low half 0x86A0 -> 65536 + 34464 = 100000
+        0x1E, 0x04,              //  1 × 1024 + 30  = 0x041E: 'N' at 370 + 100000 + 30 = 100400
+        0x01, 0xF0,              // 60 × 1024 + 1   = 0xF001: an extra detail, skipped, no time passes
+        0xEB, 0x20,              //  8 × 1024 + 235 = 0x20EB: 'A' at 100400 + 235 = 100635
+        0x00, 0x00               // the end
+    };
+    size_t count = cut_short ? 6 : sizeof(bytes);  //cut short = stop in the middle of the text
+    for (size_t i = 0; i < count; ++i) {
+        file.put(static_cast<char>(bytes[i]));
+    }
+}
+
+static void test_load_labels() {
+    write_tiny_labels(false);
+    std::vector<nnf::Label> labels = nnf::load_labels("tiny-ecg");
+
+    //the text, the long gap marker, the extra detail and the end aren't marks, so 5 are left
+    check_number("labels count", labels.size(), 5.0f);
+    if (labels.size() != 5)
+        return;
+    size_t samples[] = {18, 77, 370, 100400, 100635};
+    char symbols[] = {'+', 'N', 'V', 'N', 'A'};
+    for (size_t i = 0; i < 5; ++i) {
+        check_number("label " + std::to_string(i) + " sample", labels[i].sample, static_cast<float>(samples[i]));
+        if (labels[i].symbol != symbols[i])
+            fail("label " + std::to_string(i) + " should be " + symbols[i] + ", got " + labels[i].symbol);
+    }
+}
+
+static void test_bad_labels() {
+    try {
+        nnf::load_labels("no-such-record");
+        fail("load_labels with a missing file should throw");
+    } catch (const std::runtime_error&) {}
+
+    //the file stops in the middle of the "(N" text
+    write_tiny_labels(true);
+    try {
+        nnf::load_labels("tiny-ecg");
+        fail("load_labels with a cut-short file should throw");
+    } catch (const std::runtime_error&) {}
+}
+
+static void test_aami_class() {
+    std::string letters = "NLRej" "AaJS" "VE" "F" "/fQ" "+~\"|x![]";
+    int groups[] = {0, 0, 0, 0, 0,  1, 1, 1, 1,  2, 2,  3,  4, 4, 4,  -1, -1, -1, -1, -1, -1, -1, -1};
+    for (size_t i = 0; i < letters.size(); ++i) {
+        if (nnf::aami_class(letters[i]) != groups[i])
+            fail(std::string("aami_class of ") + letters[i] + " should be " + std::to_string(groups[i]));
+    }
+}
+
+//labels for the 3-measurement tiny record: '+' at 0, 'V' at 1, 'N' at 2
+static void write_tiny_beat_labels() {
+    std::ofstream file("tiny-ecg.atr", std::ios::binary);
+    unsigned char bytes[] = {
+        0x00, 0x70,  // 28 × 1024 + 0 = 0x7000: '+' at 0 (not a beat, skipped)
+        0x01, 0x14,  //  5 × 1024 + 1 = 0x1401: 'V' at 1
+        0x01, 0x04,  //  1 × 1024 + 1 = 0x0401: 'N' at 2 (too close to the end, skipped)
+        0x00, 0x00   // the end
+    };
+    for (unsigned char b : bytes) {
+        file.put(static_cast<char>(b));
+    }
+}
+
+static void test_load_beats() {
+    //window: 1 measurement before the peak and 2 from the peak on, so the V at 1 takes measurements 0, 1, 2
+    write_tiny_record("212", 3243, 3);
+    write_tiny_beat_labels();
+    nnf::BeatData beats = nnf::load_beats("tiny-ecg", 1, 2);
+
+    check_number("beats count", beats.labels.size(), 1.0f);
+    if (beats.labels.size() != 1)
+        return;
+    check_number("beats class is V", beats.labels[0], 2.0f);
+
+    //MLII: -0.145, 0, 1 mV. average = 0.855 / 3 = 0.285, so centred: -0.43, -0.285, 0.715
+    check_tensor("beats window", beats.windows, {1, 3}, {-0.43f, -0.285f, 0.715f});
+
+    //the same, but MLII is the second lead (like record 114): -0.065, -5.125, -1 mV
+    //average = -6.19 / 3 = -2.063333, so centred: 1.998333, -3.061667, 1.063333
+    write_tiny_record("212", 3243, 3, "V5", "MLII");
+    beats = nnf::load_beats("tiny-ecg", 1, 2);
+    check_tensor("beats window from the second lead", beats.windows, {1, 3}, {1.998333f, -3.061667f, 1.063333f});
+
+    //no MLII lead at all
+    write_tiny_record("212", 3243, 3, "V1", "V5");
+    try {
+        nnf::load_beats("tiny-ecg", 1, 2);
+        fail("load_beats without an MLII lead should throw");
+    } catch (const std::runtime_error&) {}
+}
+
 int main() {
     test_load_record();
     test_bad_records();
+    test_load_labels();
+    test_bad_labels();
+    test_aami_class();
+    test_load_beats();
 
     //tidy up the tiny files
     std::remove("tiny-ecg.hea");
     std::remove("tiny-ecg.dat");
+    std::remove("tiny-ecg.atr");
     return report();
 }

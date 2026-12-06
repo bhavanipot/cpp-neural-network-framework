@@ -421,6 +421,49 @@ int main() {
                   << " per second, " << heart.leads[0].size() << " measurements each\n";  // 2 leads, 360 per second, 650000
         std::cout << "lead " << heart.lead_names[0] << " starts: " << heart.leads[0][0] << " "
                   << heart.leads[0][1] << " " << heart.leads[0][2] << " mV\n";             // -0.145 -0.145 -0.145
+        std::vector<nnf::Label> labels = nnf::load_labels("data/mitdb/100");
+        std::cout << labels.size() << " labels, the first ones:";
+        for (size_t i = 0; i < 5; ++i) {
+            std::cout << " " << labels[i].symbol << "@" << labels[i].sample;              // +@18 N@77 N@370 N@662 N@946
+        }
+        std::cout << "\n";
+
+        // cut out every beat of recording 208: one row of 270 measurements per beat, and its class
+        nnf::BeatData beats = nnf::load_beats("data/mitdb/208");
+        size_t counts[5] = {0, 0, 0, 0, 0};
+        for (size_t i = 0; i < beats.labels.size(); ++i) {
+            counts[beats.labels[i]] += 1;
+        }
+        std::cout << "recording 208: " << beats.windows.shape()[0] << " beats of " << beats.windows.shape()[1]
+                  << " measurements. N " << counts[0] << ", S " << counts[1] << ", V " << counts[2]
+                  << ", F " << counts[3] << ", Q " << counts[4] << "\n";
+
+        // draw the first N beat and the first V beat next to each other: 270 measurements -> 45 columns
+        size_t first_n = 0, first_v = 0;
+        while (beats.labels[first_n] != 0) first_n++;
+        while (beats.labels[first_v] != 2) first_v++;
+        const float* numbers = beats.windows.data();
+        size_t width = beats.windows.shape()[1];
+        for (int row = 0; row < 12; ++row) {
+            float row_top = 2.0f - row * 0.3f;  // from +2 mV down to -1.6 mV
+            float row_bottom = row_top - 0.3f;
+            size_t which[2] = {first_n, first_v};
+            for (size_t w = 0; w < 2; ++w) {
+                for (size_t c = 0; c < 45; ++c) {
+                    float low = numbers[which[w] * width + c * 6];
+                    float high = low;
+                    for (size_t i = 0; i < 6; ++i) {
+                        float value = numbers[which[w] * width + c * 6 + i];
+                        if (value < low) low = value;
+                        if (value > high) high = value;
+                    }
+                    std::cout << (high >= row_bottom && low <= row_top ? '#' : ' ');
+                }
+                std::cout << "     ";
+            }
+            std::cout << "\n";
+        }
+        std::cout << "a normal beat (N, narrow)                         a V beat (wide, with a deep dip)\n";
     } catch (const std::runtime_error& e) {
         std::cout << "skipped: " << e.what() << " (run scripts/download_mitdb.sh)\n";
     }

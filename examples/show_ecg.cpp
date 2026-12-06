@@ -59,7 +59,17 @@ int main(int argc, char** argv) {
             }
             std::cout << "\n";
         }
-        std::cout << "the tall spikes are heartbeats (the R peaks)\n";
+
+        //under the drawing: the cardiologists' label for each beat, in the column where it is
+        std::vector<nnf::Label> labels = nnf::load_labels("data/mitdb/" + name);
+        std::string marks(columns, ' ');
+        for (size_t i = 0; i < labels.size(); ++i) {
+            if (labels[i].sample >= start && labels[i].sample < start + length)
+                marks[(labels[i].sample - start) / per_column] = labels[i].symbol;
+        }
+        std::cout << marks << "\n";
+        std::cout << "the tall spikes are heartbeats (the R peaks), with their labels underneath\n";
+        std::cout << "(N = normal, V = from the lower heart, A = early, + = rhythm change; more in docs/ecg)\n";
     } catch (const std::exception& e) {
         std::cout << e.what() << " (run scripts/download_mitdb.sh first)\n";
     }

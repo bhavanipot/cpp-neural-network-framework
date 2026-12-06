@@ -47,9 +47,11 @@ The main goal ahead is a real-time arrhythmia detector: a model that reads an
 electrocardiogram (ECG) as it streams in and flags abnormal heartbeats, running entirely on
 the CPU with this framework.
 
-- [ ] **Data:** load the [MIT-BIH Arrhythmia Database](https://physionet.org/content/mitdb/)
+- [x] **Data:** load the [MIT-BIH Arrhythmia Database](https://physionet.org/content/mitdb/)
       (48 half-hour, two-channel ECG recordings with ~110,000 beats annotated by cardiologists),
-      reading its WFDB signal and annotation files directly
+      reading its WFDB signal and annotation files directly, downloaded from PhysioNet
+      (https://physionet.org/files/mitdb/1.0.0/); see [docs/ecg](docs/ecg/README.md) for the
+      license and credits
 - [ ] **Preprocessing:** filter baseline wander and noise, and cut the signal into windows
       centred on each heartbeat
 - [ ] **Model:** 1-D convolutional layers that learn the shape of a heartbeat over time,

@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <vector>
+#include "nnf/tensor.h"
 
 namespace nnf {
 
@@ -16,5 +17,36 @@ struct EcgRecord {
 //reads 100.hea (the header) and 100.dat (the signal, stored in "format 212")
 //(download MIT-BIH with scripts/download_mitdb.sh)
 EcgRecord load_record(const std::string& path);
+
+// one mark a cardiologist put on the recording
+struct Label {
+    size_t sample;  //where it is, counted in measurements from the start (sample 360 = 1 second in)
+    char symbol;    //what it is, PhysioNet's letters: 'N' normal beat, 'V', 'A', ... and '+' for a rhythm change
+};
+
+//read a recording's labels, e.g. load_labels("data/mitdb/100") reads 100.atr
+//keeps every mark, beats and non-beats; step 3 picks out the beats
+std::vector<Label> load_labels(const std::string& path);
+
+// heartbeats cut out of a recording, and their classes (like MnistData, one row per beat)
+struct BeatData {
+    Tensor windows;               //{count, before + after}: the signal around each beat, centred around 0, in mV
+    std::vector<size_t> labels;   //the class of each beat: 0 = N, 1 = S, 2 = V, 3 = F, 4 = Q
+};
+
+//the standard AAMI group for one of PhysioNet's beat letters:
+//  0 N: N L R e j   (normal, and beats that act normal)
+//  1 S: A a J S     (early beats from the upper heart)
+//  2 V: V E         (beats from the lower heart)
+//  3 F: F           (a mix of V and normal)
+//  4 Q: / f Q       (paced, or can't be classified)
+//returns -1 for marks that aren't beats, like '+' or '~'
+int aami_class(char symbol);
+
+//read a recording and its labels, and cut a window around every beat from the MLII lead:
+//`before` measurements before the beat's peak and `after` from the peak on
+//(90 and 180 = 0.25 s before and 0.5 s after, enough for the P wave before and the T wave after)
+//marks that aren't beats, and beats too close to the start or end for a full window, are skipped
+BeatData load_beats(const std::string& path, size_t before = 90, size_t after = 180);
 
 }  // namespace nnf

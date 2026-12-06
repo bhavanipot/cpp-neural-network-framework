@@ -12,6 +12,23 @@ We use the [MIT-BIH Arrhythmia Database](https://physionet.org/content/mitdb/1.0
 electrical signal from 2 sensors on the chest, 360 times a second. Cardiologists marked every
 heartbeat (about 110,000 of them) with its position and its type.
 
+### Where the data comes from
+
+We download the files straight from PhysioNet, version 1.0.0 of the database:
+
+- Database page: https://physionet.org/content/mitdb/1.0.0/
+- The files themselves, e.g. https://physionet.org/files/mitdb/1.0.0/100.hea
+
+`scripts/download_mitdb.sh` fetches every file from that address. The data is not part of
+this repository; it's open access under the
+[Open Data Commons Attribution License v1.0](https://physionet.org/content/mitdb/view-license/1.0.0/),
+which asks us to credit:
+
+- Moody GB, Mark RG. The impact of the MIT-BIH Arrhythmia Database. *IEEE Engineering in
+  Medicine and Biology* 20(3):45-50 (2001).
+- Goldberger A, et al. PhysioBank, PhysioToolkit, and PhysioNet: Components of a new research
+  resource for complex physiologic signals. *Circulation* 101(23):e215-e220 (2000).
+
 ## What we predict
 
 For each heartbeat, which of these 5 groups it belongs to (the standard AAMI groups):
@@ -30,8 +47,8 @@ kind we catch.
 Each step has its own page, written as we build it.
 
 1. [Reading MIT-BIH](01-reading-mitbih.md) - download the recordings and read the signal
-2. Reading the labels - where each beat is, and what kind it is
-3. Cutting out beats - a short window around every beat, grouped into the 5 classes
+2. [Reading the labels](02-beat-labels.md) - where each beat is, and what kind it is
+3. [Cutting out beats](03-cutting-out-beats.md) - a short window around every beat, grouped into the 5 classes
 4. 1-D convolution - filters that slide along time instead of across a picture
 5. Splitting by patient - train on some people, test on people the model has never seen
 6. Weighted loss and per-class scores - so the rare beats count
