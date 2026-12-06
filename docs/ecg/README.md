@@ -49,7 +49,7 @@ Each step has its own page, written as we build it.
 1. [Reading MIT-BIH](01-reading-mitbih.md) - download the recordings and read the signal
 2. [Reading the labels](02-beat-labels.md) - where each beat is, and what kind it is
 3. [Cutting out beats](03-cutting-out-beats.md) - a short window around every beat, grouped into the 5 classes
-4. 1-D convolution - filters that slide along time instead of across a picture
+4. [1-D convolution](04-1d-convolution.md) - filters that slide along time instead of across a picture
 5. Splitting by patient - train on some people, test on people the model has never seen
 6. Weighted loss and per-class scores - so the rare beats count
 7. Real-time demo - play a recording at its true speed and label beats as they come in

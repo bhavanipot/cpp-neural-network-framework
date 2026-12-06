@@ -141,6 +141,71 @@ static void test_conv2d_learns_lines() {
     check_number("conv learns vertical vs horizontal lines", correct, static_cast<float>(count));
 }
 
+static void test_conv1d_layer() {
+    nnf::Conv1d layer(2, 4, 3);  //2 channels in, 4 filters, each 3 long
+
+    check_number("conv1d W filters", layer.weight().shape()[0], 4.0f);
+    check_number("conv1d W channels", layer.weight().shape()[1], 2.0f);
+    check_number("conv1d W length", layer.weight().shape()[2], 3.0f);
+    check_tensor("conv1d b starts at zero", layer.bias(), {4}, {0, 0, 0, 0});
+    check_number("conv1d parameters are W and b", layer.parameters().size(), 2.0f);
+
+    //2 signals with 2 channels, 10 long -> 4 maps, 8 long each
+    Tensor out = layer.forward(Tensor::zeros({2, 2, 10}));
+    check_number("conv1d output batch", out.shape()[0], 2.0f);
+    check_number("conv1d output filters", out.shape()[1], 4.0f);
+    check_number("conv1d output length", out.shape()[2], 8.0f);
+}
+
+static void test_conv1d_learns_beats() {
+    //signals 12 long with a bump anywhere, like a tiny heartbeat:
+    //a narrow spike (1 number of 1.0) is class 0, a wide bump (4 numbers of 0.5) is class 1
+    std::vector<float> numbers;
+    std::vector<size_t> answers;
+    for (size_t start = 0; start < 9; ++start) {
+        for (size_t kind = 0; kind < 2; ++kind) {
+            std::vector<float> signal(12, 0.0f);
+            if (kind == 0) {
+                signal[start + 1] = 1.0f;                   //narrow
+            } else {
+                for (size_t i = 0; i < 4; ++i) {
+                    signal[start + i] = 0.5f;               //wide
+                }
+            }
+            numbers.insert(numbers.end(), signal.begin(), signal.end());
+            answers.push_back(kind);
+        }
+    }
+    size_t count = answers.size();  //18 signals
+    Tensor x = Tensor::from_vector(numbers, {count, 1, 12});  //1 lead: 1 channel
+
+    //conv -> relu -> pool -> flatten -> 2 scores
+    nnf::Conv1d conv(1, 4, 3, 1);  //{18, 1, 12} -> {18, 4, 10}
+    nnf::Linear output(20, 2, 2);  //pooled {18, 4, 5} flattened to {18, 20}
+    std::vector<Tensor> params = conv.parameters();
+    for (const Tensor& p : output.parameters()) {
+        params.push_back(p);
+    }
+    nnf::SGD opt(params, 0.1f);
+
+    for (int step = 0; step < 400; ++step) {
+        opt.zero_grad();
+        Tensor pooled = nnf::max_pool1d(nnf::relu(conv.forward(x)));
+        nnf::cross_entropy(output.forward(pooled.reshape({count, 20})), answers).backward();
+        opt.step();
+    }
+
+    //every bump, wherever it is, should be told apart
+    Tensor pooled = nnf::max_pool1d(nnf::relu(conv.forward(x)));
+    std::vector<size_t> guesses = nnf::argmax(output.forward(pooled.reshape({count, 20})));
+    size_t correct = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (guesses[i] == answers[i])
+            ++correct;
+    }
+    check_number("conv1d learns narrow vs wide bumps", correct, static_cast<float>(count));
+}
+
 int main() {
     test_linear_shapes();
     test_linear_math();
@@ -148,5 +213,7 @@ int main() {
     test_linear_learns_a_line();
     test_conv2d_layer();
     test_conv2d_learns_lines();
+    test_conv1d_layer();
+    test_conv1d_learns_beats();
     return report();
 }

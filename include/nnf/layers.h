@@ -40,4 +40,22 @@ private:
     Tensor b_;            //one bias per filter
 };
 
+// A 1-D convolution layer: `filters` small pattern detectors, k numbers long, that slide along signals
+//x has shape {batch, channels, length}, out has shape {batch, filters, length - k + 1}
+//channels: 1 for one ECG lead, or the number of filters in the conv layer before
+class Conv1d {
+public:
+    Conv1d(size_t channels, size_t filters, size_t k, unsigned seed = 42);
+
+    Tensor forward(const Tensor& x) const;    //conv1d(x, W, b)
+    std::vector<Tensor> parameters() const;   //{W, b}, to hand to the optimizer
+
+    Tensor weight() const { return W_; }      //W, shape {filters, channels, k}
+    Tensor bias() const { return b_; }        //b, shape {filters}
+
+private:
+    Tensor W_;            //the filters
+    Tensor b_;            //one bias per filter
+};
+
 }  // namespace nnf

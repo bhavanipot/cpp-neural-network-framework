@@ -53,4 +53,23 @@ std::vector<Tensor> Conv2d::parameters() const {
     return {W_, b_};
 }
 
+// make the filters random (He initialization: each output adds up channels × k inputs) and b zero, both tracked
+Conv1d::Conv1d(size_t channels, size_t filters, size_t k, unsigned seed)
+    : W_(Tensor::randn({filters, channels, k}, seed) * std::sqrt(2.0f / static_cast<float>(channels * k))),
+      b_(Tensor::zeros({filters})) {
+
+    W_.set_requires_grad(true);
+    b_.set_requires_grad(true);
+}
+
+// slide every filter along every signal, each map starting at its filter's bias
+Tensor Conv1d::forward(const Tensor& x) const {
+    return conv1d(x, W_, b_);
+}
+
+// the weights the optimizer should look after
+std::vector<Tensor> Conv1d::parameters() const {
+    return {W_, b_};
+}
+
 }  // namespace nnf

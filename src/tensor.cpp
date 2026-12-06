@@ -317,6 +317,8 @@ std::string op_name(Op op) {
     if (op == Op::SumAxis) return "SumAxis";
     if (op == Op::Conv2d) return "Conv2d";
     if (op == Op::MaxPool2d) return "MaxPool2d";
+    if (op == Op::Conv1d) return "Conv1d";
+    if (op == Op::MaxPool1d) return "MaxPool1d";
     return "None";
 }
 
@@ -864,6 +866,189 @@ static void blame_max_pool2d(TensorImpl& t) {
     }
 }
 
+// ---- conv1d helpers: the same im2col trick as conv2d, along time only ----
+//a signal is like a picture 1 row tall, so the patches only slide one way
+//x[b][c][pos] is at (b * channels + c) * length + pos
+//w[f][c][j] is at (f * channels + c) * k + j, which is row f, column c × k + j
+
+//fill cols with signal b's patches: cols[c × k + j][pos] = x[b][c][pos + j]
+static void im2col_1d(const float* x_nums, float* cols, size_t b, size_t channels,
+                      size_t length, size_t k) {
+    size_t out_len = length - k + 1;
+
+    for (size_t c = 0; c < channels; ++c) {
+        for (size_t j = 0; j < k; ++j) {
+            float* cols_row = cols + (c * k + j) * out_len;  //one row of the table
+            for (size_t pos = 0; pos < out_len; ++pos) {
+                cols_row[pos] = x_nums[(b * channels + c) * length + pos + j];
+            }
+        }
+    }
+}
+
+//the opposite of im2col_1d, for blame: each table number's blame goes back to where it was
+//copied from (a number is copied into up to k patches, so its blame is added up over all of them)
+static void col2im_1d(const float* cols_grad, float* x_grad, size_t b, size_t channels,
+                      size_t length, size_t k) {
+    size_t out_len = length - k + 1;
+
+    for (size_t c = 0; c < channels; ++c) {
+        for (size_t j = 0; j < k; ++j) {
+            const float* cols_row = cols_grad + (c * k + j) * out_len;
+            for (size_t pos = 0; pos < out_len; ++pos) {
+                x_grad[(b * channels + c) * length + pos + j] += cols_row[pos];
+            }
+        }
+    }
+}
+
+//signals b_start to b_end of conv1d
+static void conv1d_signals(const float* x_nums, const float* w_nums, const float* bias_nums,
+                           float* result_nums, size_t channels, size_t filters, size_t length, size_t k,
+                           size_t b_start, size_t b_end) {
+    size_t patch = channels * k;           //numbers in one patch
+    size_t positions = length - k + 1;     //output positions in one map
+    std::vector<float> cols(patch * positions);  //this thread's own table
+
+    for (size_t b = b_start; b < b_end; ++b) {
+        float* maps = result_nums + b * filters * positions;  //signal b's maps, {filters, positions}
+
+        //each map starts at its filter's bias, then the matmul adds on top
+        for (size_t f = 0; f < filters; ++f) {
+            for (size_t p = 0; p < positions; ++p) {
+                maps[f * positions + p] = bias_nums[f];
+            }
+        }
+
+        im2col_1d(x_nums, cols.data(), b, channels, length, k);
+        matmul_rows(w_nums, cols.data(), maps, patch, positions, 0, filters);  //maps += filters × cols
+    }
+}
+
+//blame for signals b_start to b_end, the same as conv2d's:
+//  filter blame += map blame × colsᵀ    (blame_a_rows)
+//  table blame   = filtersᵀ × map blame (blame_b_rows), then col2im_1d sends it back to the signal
+//w_grad or x_grad is nullptr when that blame isn't needed
+static void conv1d_blame_signals(const float* x_nums, const float* w_nums, const float* blame,
+                                 float* w_grad, float* x_grad, size_t channels, size_t filters,
+                                 size_t length, size_t k, size_t b_start, size_t b_end) {
+    size_t patch = channels * k;
+    size_t positions = length - k + 1;
+    std::vector<float> cols(patch * positions);
+    std::vector<float> cols_grad(patch * positions);
+
+    for (size_t b = b_start; b < b_end; ++b) {
+        const float* map_blame = blame + b * filters * positions;  //signal b's map blame, {filters, positions}
+
+        if (w_grad != nullptr) {
+            im2col_1d(x_nums, cols.data(), b, channels, length, k);
+            blame_a_rows(map_blame, cols.data(), w_grad, patch, positions, 0, filters);
+        }
+
+        if (x_grad != nullptr) {
+            for (size_t n = 0; n < cols_grad.size(); ++n) {
+                cols_grad[n] = 0.0f;
+            }
+            blame_b_rows(w_nums, map_blame, cols_grad.data(), filters, patch, positions, 0, patch);
+            col2im_1d(cols_grad.data(), x_grad, b, channels, length, k);
+        }
+    }
+}
+
+//conv1d: the same blame rules as conv2d, along time only
+//a filter number's blame gets  arriving blame × the signal number it was multiplied with
+//a signal number's blame gets  arriving blame × the filter number it was multiplied with
+//a bias's blame gets  the arriving blame added up over every position of its filter's maps
+static void blame_conv1d(TensorImpl& t) {
+    TensorImpl& x = *t.parents[0];
+    TensorImpl& w = *t.parents[1];
+    TensorImpl& bias = *t.parents[2];
+
+    size_t batch = x.shape[0];
+    size_t channels = x.shape[1];
+    size_t length = x.shape[2];
+    size_t filters = w.shape[0];
+    size_t k = w.shape[2];
+    size_t out_len = length - k + 1;
+
+    //the biases' blame: bias f was added to every number of filter f's maps
+    if (bias.requires_grad) {
+        for (size_t b = 0; b < batch; ++b) {
+            for (size_t f = 0; f < filters; ++f) {
+                float total = 0.0f;
+                for (size_t pos = 0; pos < out_len; ++pos) {
+                    total += t.grad[(b * filters + f) * out_len + pos];
+                }
+                bias.grad[f] += total;
+            }
+        }
+    }
+
+    if (!w.requires_grad && !x.requires_grad)
+        return;
+
+    std::vector<float> x_nums = values_of(x);
+    std::vector<float> w_nums = values_of(w);
+    size_t threads = threads_for(batch * filters * channels * out_len * k);
+
+    //split by signal, with each thread adding into its own copy of the filter blame (w_parts),
+    //added together at the end, the same as conv2d
+    std::vector<std::vector<float>> w_parts(threads, std::vector<float>(w.grad.size(), 0.0f));
+    float* x_grad = x.requires_grad ? x.grad.data() : nullptr;
+
+    if (threads == 1) {
+        conv1d_blame_signals(x_nums.data(), w_nums.data(), t.grad.data(),
+                             w.requires_grad ? w_parts[0].data() : nullptr, x_grad,
+                             channels, filters, length, k, 0, batch);
+    } else {
+        size_t per_thread = (batch + threads - 1) / threads;
+        std::vector<std::thread> workers;
+        for (size_t n = 0; n < threads; ++n) {
+            size_t start = std::min(batch, n * per_thread);
+            size_t end = std::min(batch, start + per_thread);
+            float* w_part = w.requires_grad ? w_parts[n].data() : nullptr;
+            workers.push_back(std::thread(conv1d_blame_signals, x_nums.data(), w_nums.data(), t.grad.data(),
+                                          w_part, x_grad, channels, filters, length, k, start, end));
+        }
+        for (std::thread& worker : workers) {
+            worker.join();
+        }
+    }
+
+    //add every thread's filter blame together
+    if (w.requires_grad) {
+        for (size_t n = 0; n < threads; ++n) {
+            for (size_t i = 0; i < w.grad.size(); ++i) {
+                w.grad[i] += w_parts[n][i];
+            }
+        }
+    }
+}
+
+//max_pool1d: only the bigger number of each pair reached the output,
+//so all the blame goes to it and the other gets none
+//[1 3] -> 3, so the blame goes back as [0 g]
+static void blame_max_pool1d(TensorImpl& t) {
+    TensorImpl& x = *t.parents[0];
+
+    size_t batch = x.shape[0];
+    size_t channels = x.shape[1];
+    size_t length = x.shape[2];
+    size_t out_len = length / 2;
+
+    std::vector<float> x_nums = values_of(x);
+
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t c = 0; c < channels; ++c) {
+            for (size_t pos = 0; pos < out_len; ++pos) {
+                size_t first = (b * channels + c) * length + pos * 2;
+                size_t best = x_nums[first + 1] > x_nums[first] ? first + 1 : first;  //the same choice as the forward pass
+                x.grad[best] += t.grad[(b * channels + c) * out_len + pos];
+            }
+        }
+    }
+}
+
 //transpose: the numbers didn't change, only rows and columns swapped,
 //so the blame is swapped back: a[i][j] gets the blame of result[j][i]
 static void blame_transpose(TensorImpl& t) {
@@ -926,6 +1111,8 @@ static void pass_blame_back(TensorImpl& t) {
     if (t.op == Op::SumAxis)   blame_sum_axis(t);
     if (t.op == Op::Conv2d)    blame_conv2d(t);
     if (t.op == Op::MaxPool2d) blame_max_pool2d(t);
+    if (t.op == Op::Conv1d)    blame_conv1d(t);
+    if (t.op == Op::MaxPool1d) blame_max_pool1d(t);
 }
 
 // fill in grad for every tracked tensor this one was made from
@@ -1520,6 +1707,112 @@ Tensor max_pool2d(const Tensor& x) {
     //if the input is tracked, write the receipt line for autograd
     if (x.requires_grad())
         result.record(Op::MaxPool2d, {x});
+
+    return result;
+}
+
+// 1-D convolution: slide each filter along each signal (like a heartbeat), one way only
+//x {batch, channels, length}, w {filters, channels, k}, bias {filters}
+//  -> {batch, filters, length - k + 1}
+//out[b][f][pos] = bias[f] + the k numbers of every channel of x starting at pos,
+//                 dotted with filter f's numbers for that channel, all added up
+//e.g. [0 0.1 0.2 1.5 0.3 0.1 0] with the filter [-1 -1 4 -1 -1] -> [-1.1 5.3 -0.6]: a spike at position 1
+//the same as conv2d on a picture 1 row tall, with filters 1 row tall
+Tensor conv1d(const Tensor& x, const Tensor& w, const Tensor& bias) {
+
+    //x is {batch, channels, length}, w is {filters, channels, k}
+    if (x.shape().size() != 3 || w.shape().size() != 3)
+        throw std::invalid_argument("conv1d: x must be {batch, channels, length} and w {filters, channels, k}");
+
+    size_t batch = x.shape()[0];
+    size_t channels = x.shape()[1];
+    size_t length = x.shape()[2];
+    size_t filters = w.shape()[0];
+    size_t k = w.shape()[2];
+
+    //every filter needs one row of numbers for each channel of the signal
+    if (w.shape()[1] != channels)
+        throw std::invalid_argument("conv1d: w must have one row per channel of x");
+
+    //one bias number per filter
+    if (bias.shape().size() != 1 || bias.shape()[0] != filters)
+        throw std::invalid_argument("conv1d: bias must be {filters}");
+
+    //the filter has to fit inside the signal
+    if (k > length)
+        throw std::invalid_argument("conv1d: filter is longer than the signal");
+
+    size_t out_len = length - k + 1;  //how many positions the filter fits at
+
+    require_contiguous(x);
+    require_contiguous(w);
+    require_contiguous(bias);
+
+    Tensor result = Tensor::zeros({batch, filters, out_len});
+
+    const float* x_nums = x.data();
+    const float* w_nums = w.data();
+    const float* bias_nums = bias.data();
+    float* result_nums = result.data();
+
+    //split by signal across threads: each thread writes only its own signals' maps
+    size_t threads = threads_for(batch * filters * channels * out_len * k);
+
+    if (threads == 1) {
+        conv1d_signals(x_nums, w_nums, bias_nums, result_nums, channels, filters, length, k, 0, batch);
+    } else {
+        size_t per_thread = (batch + threads - 1) / threads;
+        std::vector<std::thread> workers;
+        for (size_t n = 0; n < threads; ++n) {
+            size_t start = std::min(batch, n * per_thread);
+            size_t end = std::min(batch, start + per_thread);
+            workers.push_back(std::thread(conv1d_signals, x_nums, w_nums, bias_nums, result_nums,
+                                          channels, filters, length, k, start, end));
+        }
+        for (std::thread& worker : workers) {
+            worker.join();
+        }
+    }
+
+    //if any input is tracked, write the receipt line for autograd
+    if (x.requires_grad() || w.requires_grad() || bias.requires_grad())
+        result.record(Op::Conv1d, {x, w, bias});
+
+    return result;
+}
+
+// keep the bigger number of each pair, halving the length
+//[1 3 2 0 5 4] -> [3 2 5]
+//an odd last number has no pair, so it's dropped (like a picture edge); other sizes would add a size argument
+Tensor max_pool1d(const Tensor& x) {
+
+    if (x.shape().size() != 3)
+        throw std::invalid_argument("max_pool1d: x must be {batch, channels, length}");
+
+    size_t batch = x.shape()[0];
+    size_t channels = x.shape()[1];
+    size_t length = x.shape()[2];
+    size_t out_len = length / 2;
+
+    Tensor ordered = x.contiguous();
+    const float* x_nums = ordered.data();
+
+    Tensor result = Tensor::zeros({batch, channels, out_len});
+    float* result_nums = result.data();
+
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t c = 0; c < channels; ++c) {
+            for (size_t pos = 0; pos < out_len; ++pos) {
+                size_t first = (b * channels + c) * length + pos * 2;
+                float bigger = x_nums[first + 1] > x_nums[first] ? x_nums[first + 1] : x_nums[first];
+                result_nums[(b * channels + c) * out_len + pos] = bigger;
+            }
+        }
+    }
+
+    //if the input is tracked, write the receipt line for autograd
+    if (x.requires_grad())
+        result.record(Op::MaxPool1d, {x});
 
     return result;
 }

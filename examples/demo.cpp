@@ -497,6 +497,13 @@ int main() {
     nnf::Tensor need_both = nnf::Tensor::from_vector({-2}, {1});   // one stroke alone isn't enough
     std::cout << nnf::relu(nnf::conv2d(strokes, corner, need_both)).to_string() << "\n";  // [0, 1, 0, 0]: the corner of the 7
 
+    // 1-D convolution: the same, sliding along time only (for heartbeats)
+    // the filter [-1 -1 4 -1 -1] is big where the middle sticks out above its neighbours
+    nnf::Tensor tiny_beat = nnf::Tensor::from_vector({0, 0.1f, 0.2f, 1.5f, 0.3f, 0.1f, 0}, {1, 1, 7});  // 1 signal, 1 lead, 7 long
+    nnf::Tensor spike_filter = nnf::Tensor::from_vector({-1, -1, 4, -1, -1}, {1, 1, 5});               // 1 filter, 5 long
+    std::cout << nnf::conv1d(tiny_beat, spike_filter, nnf::Tensor::zeros({1})).to_string() << "\n";  // [-1.1, 5.3, -0.6]: the spike is at position 1
+    std::cout << nnf::max_pool1d(nnf::Tensor::from_vector({1, 3, 2, 0, 5, 4}, {1, 1, 6})).to_string() << "\n";  // [3, 2, 5], bigger of each pair
+
     // ---- saving and loading weights ----
     std::cout << "--- save and load tests ---\n";
     nnf::Linear trained(3, 2, 1);

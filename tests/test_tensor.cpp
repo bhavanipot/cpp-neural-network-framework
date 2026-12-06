@@ -272,6 +272,107 @@ static void test_max_pool2d() {
     } catch (const std::invalid_argument&) {}
 }
 
+static void test_conv1d() {
+    //the spike example: the filter [-1 -1 4 -1 -1] is big where the middle sticks out
+    //position 0: -0 - 0.1 + 4×0.2 - 1.5 - 0.3 = -1.1
+    //position 1: -0.1 - 0.2 + 4×1.5 - 0.3 - 0.1 = 5.3   <- the spike
+    //position 2: -0.2 - 1.5 + 4×0.3 - 0.1 - 0 = -0.6
+    Tensor beat = Tensor::from_vector({0, 0.1f, 0.2f, 1.5f, 0.3f, 0.1f, 0}, {1, 1, 7});
+    Tensor spike = Tensor::from_vector({-1, -1, 4, -1, -1}, {1, 1, 5});
+    check_tensor("conv1d finds the spike", nnf::conv1d(beat, spike, Tensor::zeros({1})), {1, 1, 3}, {-1.1f, 5.3f, -0.6f});
+    check_tensor("conv1d with bias", nnf::conv1d(beat, spike, Tensor::from_vector({10}, {1})), {1, 1, 3}, {8.9f, 15.3f, 9.4f});
+
+    //2 channels: each filter has one row per channel, and the rows' results add up
+    //[1 2 3] with [1 0] -> [1 2], and [4 5 6] with [0 1] -> [5 6], together [6 8]
+    Tensor two = Tensor::from_vector({1, 2, 3, 4, 5, 6}, {1, 2, 3});
+    Tensor rows = Tensor::from_vector({1, 0, 0, 1}, {1, 2, 2});
+    check_tensor("conv1d adds up every channel", nnf::conv1d(two, rows, Tensor::zeros({1})), {1, 1, 2}, {6, 8});
+
+    try {
+        nnf::conv1d(beat, Tensor::zeros({1, 1, 8}), Tensor::zeros({1}));
+        fail("conv1d with a filter longer than the signal should throw");
+    } catch (const std::invalid_argument&) {}
+    try {
+        nnf::conv1d(Tensor::zeros({1, 7}), spike, Tensor::zeros({1}));
+        fail("conv1d with a 2-D signal should throw");
+    } catch (const std::invalid_argument&) {}
+    try {
+        nnf::conv1d(beat, spike, Tensor::zeros({2}));
+        fail("conv1d with 2 biases for 1 filter should throw");
+    } catch (const std::invalid_argument&) {}
+    try {
+        nnf::conv1d(beat, Tensor::zeros({1, 2, 5}), Tensor::zeros({1}));
+        fail("conv1d with 2 rows per filter for a 1-channel signal should throw");
+    } catch (const std::invalid_argument&) {}
+}
+
+//the same check as test_threaded_conv2d: big enough to use threads, compared with the plain formula
+static void test_threaded_conv1d() {
+    size_t batch = 41, channels = 3, length = 300, filters = 7, k = 5, out = length - k + 1;  //41 × 7 × 3 × 296 × 5 = 1.3 million, enough for threads
+    Tensor x = Tensor::randn({batch, channels, length}, 1);
+    Tensor w = Tensor::randn({filters, channels, k}, 2);
+    Tensor m = Tensor::randn({batch, filters, out}, 3);
+    Tensor bias = Tensor::randn({filters}, 4);
+    x.set_requires_grad(true);
+    w.set_requires_grad(true);
+    bias.set_requires_grad(true);
+    Tensor maps = nnf::conv1d(x, w, bias);
+    nnf::sum(maps * m).backward();
+
+    //the plain formula, worked out the slow way
+    std::vector<float> slow_maps(batch * filters * out, 0.0f);
+    std::vector<float> slow_x_blame(batch * channels * length, 0.0f);
+    std::vector<float> slow_w_blame(filters * channels * k, 0.0f);
+    std::vector<float> slow_bias_blame(filters, 0.0f);
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t f = 0; f < filters; ++f) {
+            for (size_t pos = 0; pos < out; ++pos) {
+                size_t o = (b * filters + f) * out + pos;
+                slow_maps[o] += bias.data()[f];
+                slow_bias_blame[f] += m.data()[o];
+                for (size_t c = 0; c < channels; ++c) {
+                    for (size_t j = 0; j < k; ++j) {
+                        size_t number = (b * channels + c) * length + pos + j;
+                        size_t weight = (f * channels + c) * k + j;
+                        slow_maps[o] += x.data()[number] * w.data()[weight];
+                        slow_x_blame[number] += m.data()[o] * w.data()[weight];
+                        slow_w_blame[weight] += m.data()[o] * x.data()[number];
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < slow_maps.size(); ++i) {
+        check_number("threaded conv1d matches slow", maps.data()[i], slow_maps[i], 1e-3f);
+    }
+    for (size_t i = 0; i < slow_x_blame.size(); ++i) {
+        check_number("threaded conv1d signal blame", x.grad().data()[i], slow_x_blame[i], 1e-3f);
+    }
+    for (size_t i = 0; i < slow_w_blame.size(); ++i) {
+        check_number("threaded conv1d filter blame", w.grad().data()[i], slow_w_blame[i], 1e-2f);
+    }
+    for (size_t i = 0; i < slow_bias_blame.size(); ++i) {
+        check_number("threaded conv1d bias blame", bias.grad().data()[i], slow_bias_blame[i], 1e-2f);
+    }
+}
+
+static void test_max_pool1d() {
+    //the bigger of each pair; the odd 7th number has no pair and is dropped
+    Tensor x = Tensor::from_vector({1, 3, 2, 0, 5, 4, 9}, {1, 1, 7});
+    check_tensor("max_pool1d", nnf::max_pool1d(x), {1, 1, 3}, {3, 2, 5});
+
+    //all the blame goes to the bigger of each pair
+    x.set_requires_grad(true);
+    nnf::sum(nnf::max_pool1d(x)).backward();
+    check_tensor("max_pool1d blame", x.grad(), {1, 1, 7}, {0, 1, 1, 0, 1, 0, 0});
+
+    try {
+        nnf::max_pool1d(Tensor::zeros({4, 4}));
+        fail("max_pool1d with a 2-D input should throw");
+    } catch (const std::invalid_argument&) {}
+}
+
 //blame reads in-order tensors with a straight copy, and views (like a transpose) with the
 //slow index walk: both must give the same blame
 static void test_values_of_shortcut() {
@@ -574,6 +675,8 @@ static Tensor f_softmax(const std::vector<Tensor>& x)        { return nnf::sum(n
 static Tensor f_layer(const std::vector<Tensor>& x)          { return nnf::mean(nnf::tanh(nnf::matmul(x[0], x[1]) + x[2])); }
 static Tensor f_conv2d(const std::vector<Tensor>& x)         { return nnf::sum(nnf::conv2d(x[0], x[1], x[2]) * x[3]); }
 static Tensor f_max_pool2d(const std::vector<Tensor>& x)     { return nnf::sum(nnf::max_pool2d(x[0]) * x[1]); }
+static Tensor f_conv1d(const std::vector<Tensor>& x)         { return nnf::sum(nnf::conv1d(x[0], x[1], x[2]) * x[3]); }
+static Tensor f_max_pool1d(const std::vector<Tensor>& x)     { return nnf::sum(nnf::max_pool1d(x[0]) * x[1]); }
 
 //a fresh, untracked copy of t's numbers
 static Tensor copy_of(const Tensor& t) {
@@ -722,6 +825,15 @@ static void test_conv_backward() {
                                     0.5f, 7, 9, 1.2f,
                                     6, 1.8f, 3.3f, 2.2f}, {1, 1, 4, 4});
     check_gradient("max_pool2d", f_max_pool2d, {x, Tensor::from_vector({1, -2, 3, 0.5f}, {1, 1, 2, 2})});
+
+    //conv1d: random signals (2 channels, 6 long), 3 filters 3 long, biases, and weights on each output
+    check_gradient("conv1d", f_conv1d,
+                   {Tensor::randn({2, 2, 6}, 1), Tensor::randn({3, 2, 3}, 2), Tensor::randn({3}, 4),
+                    Tensor::randn({2, 3, 4}, 3)});
+
+    //max_pool1d: values far apart, so a small nudge never changes which one is bigger
+    Tensor s = Tensor::from_vector({1, 3, 2.5f, 0, 5, 4.2f}, {1, 1, 6});
+    check_gradient("max_pool1d", f_max_pool1d, {s, Tensor::from_vector({1, -2, 3}, {1, 1, 3})});
 }
 
 static void test_matmul_backward() {
@@ -819,6 +931,9 @@ int main() {
     test_conv2d_channels();
     test_threaded_conv2d();
     test_max_pool2d();
+    test_conv1d();
+    test_threaded_conv1d();
+    test_max_pool1d();
     test_conv_backward();
     test_reshape();
     test_transpose_and_contiguous();
