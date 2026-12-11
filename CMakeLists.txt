@@ -33,6 +33,9 @@ target_link_libraries(bench_matmul PRIVATE nnf)
 add_executable(show_ecg examples/show_ecg.cpp)
 target_link_libraries(show_ecg PRIVATE nnf)
 
+add_executable(train_ecg examples/train_ecg.cpp)
+target_link_libraries(train_ecg PRIVATE nnf)
+
 # tests: run with ctest --test-dir build
 enable_testing()
 add_executable(test_tensor tests/test_tensor.cpp)

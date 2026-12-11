@@ -189,6 +189,49 @@ static void test_load_beats() {
     } catch (const std::runtime_error&) {}
 }
 
+static void test_load_patients() {
+    //the tiny record twice, from the folder "." (here), with the same small window as test_load_beats:
+    //its 1 beat (the V) each time, stacked into 2 rows
+    write_tiny_record("212", 3243, 3);
+    write_tiny_beat_labels();
+    nnf::BeatData both = nnf::load_patients(".", {"tiny-ecg", "tiny-ecg"}, 1, 2);
+    check_number("load_patients count", both.labels.size(), 2.0f);
+    if (both.labels.size() == 2) {
+        check_number("load_patients first class", both.labels[0], 2.0f);
+        check_number("load_patients second class", both.labels[1], 2.0f);
+    }
+    check_tensor("load_patients rows", both.windows, {2, 3}, {-0.43f, -0.285f, 0.715f,
+                                                              -0.43f, -0.285f, 0.715f});
+
+    //no recordings at all: an empty table
+    nnf::BeatData empty = nnf::load_patients(".", {});
+    check_number("load_patients with no recordings", empty.labels.size(), 0.0f);
+}
+
+static void test_beat_batch_and_shuffle() {
+    //3 beats, 2 numbers each: row i is {i, i + 0.5}, with class i
+    nnf::BeatData data{Tensor::from_vector({0, 0.5f, 1, 1.5f, 2, 2.5f}, {3, 2}), {0, 1, 2}};
+
+    nnf::BeatData middle = nnf::batch(data, 1, 1);
+    check_tensor("beat batch", middle.windows, {1, 2}, {1, 1.5f});
+    check_number("beat batch class", middle.labels[0], 1.0f);
+
+    nnf::BeatData last = nnf::batch(data, 2, 64);  //asking past the end gives what's left
+    check_number("beat batch at the end", last.labels.size(), 1.0f);
+
+    //shuffled: every beat still has its own class, so row i is still {class, class + 0.5}
+    nnf::BeatData mixed = nnf::shuffle(data, 7);
+    check_number("shuffle keeps the count", mixed.labels.size(), 3.0f);
+    float class_total = 0.0f;
+    for (size_t i = 0; i < 3; ++i) {
+        float c = static_cast<float>(mixed.labels[i]);
+        check_number("shuffle keeps beat and class together", mixed.windows.data()[i * 2], c);
+        check_number("shuffle keeps the whole row", mixed.windows.data()[i * 2 + 1], c + 0.5f);
+        class_total += c;
+    }
+    check_number("shuffle keeps every beat", class_total, 3.0f);
+}
+
 int main() {
     test_load_record();
     test_bad_records();
@@ -196,6 +239,8 @@ int main() {
     test_bad_labels();
     test_aami_class();
     test_load_beats();
+    test_load_patients();
+    test_beat_batch_and_shuffle();
 
     //tidy up the tiny files
     std::remove("tiny-ecg.hea");

@@ -1,6 +1,8 @@
+#include <algorithm>   //std::min, std::shuffle
 #include <cstdint>     //uint16_t, for the checksum
 #include <fstream>     //std::ifstream
 #include <iterator>    //std::istreambuf_iterator, to read a whole file
+#include <random>      //std::mt19937, for shuffle
 #include <sstream>     //std::istringstream, to split header lines into words
 #include <stdexcept>   //std::runtime_error
 #include "nnf/ecg.h"
@@ -233,6 +235,74 @@ BeatData load_beats(const std::string& path, size_t before, size_t after) {
     }
 
     return BeatData{Tensor::from_vector(numbers, {classes.size(), width}), classes};
+}
+
+// cut out the beats of every recording in the list, and stack them into one table
+BeatData load_patients(const std::string& folder, const std::vector<std::string>& records,
+                       size_t before, size_t after) {
+    std::vector<float> numbers;
+    std::vector<size_t> classes;
+    size_t width = before + after;
+
+    for (size_t r = 0; r < records.size(); ++r) {
+        BeatData one = load_beats(folder + "/" + records[r], before, after);
+
+        //add this recording's rows and classes on the end
+        const float* rows = one.windows.data();
+        for (size_t i = 0; i < one.windows.numel(); ++i) {
+            numbers.push_back(rows[i]);
+        }
+        for (size_t i = 0; i < one.labels.size(); ++i) {
+            classes.push_back(one.labels[i]);
+        }
+    }
+
+    return BeatData{Tensor::from_vector(numbers, {classes.size(), width}), classes};
+}
+
+// beats start, start + 1, ... (the last batch may be shorter)
+BeatData batch(const BeatData& data, size_t start, size_t count) {
+    size_t width = data.windows.shape()[1];
+    size_t end = std::min(start + count, data.labels.size());
+
+    std::vector<float> numbers;
+    std::vector<size_t> classes;
+    for (size_t row = start; row < end; ++row) {
+        for (size_t i = 0; i < width; ++i) {
+            numbers.push_back(data.windows.data()[row * width + i]);
+        }
+        classes.push_back(data.labels[row]);
+    }
+
+    return BeatData{Tensor::from_vector(numbers, {end - start, width}), classes};
+}
+
+// the same beats in a random order: order {0, 1, 2, 3} might become {2, 0, 3, 1}
+BeatData shuffle(const BeatData& data, unsigned seed) {
+    size_t count = data.labels.size();
+    size_t width = data.windows.shape()[1];
+
+    //the new order: start with 0, 1, 2, ... then mix it up
+    std::vector<size_t> order(count);
+    for (size_t i = 0; i < count; ++i) {
+        order[i] = i;
+    }
+    std::mt19937 generator(seed);
+    std::shuffle(order.begin(), order.end(), generator);
+
+    //copy each beat and its class to their new place, together
+    std::vector<float> numbers(count * width);
+    std::vector<size_t> classes(count);
+    const float* old_numbers = data.windows.data();
+    for (size_t i = 0; i < count; ++i) {
+        size_t from = order[i];
+        for (size_t j = 0; j < width; ++j) {
+            numbers[i * width + j] = old_numbers[from * width + j];
+        }
+        classes[i] = data.labels[from];
+    }
+
+    return BeatData{Tensor::from_vector(numbers, {count, width}), classes};
 }
 
 }  // namespace nnf

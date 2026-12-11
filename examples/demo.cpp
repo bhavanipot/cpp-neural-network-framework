@@ -464,6 +464,16 @@ int main() {
             std::cout << "\n";
         }
         std::cout << "a normal beat (N, narrow)                         a V beat (wide, with a deep dip)\n";
+
+        // several patients joined into one table (train_ecg does this for all 22 training patients)
+        nnf::BeatData two_patients = nnf::load_patients("data/mitdb", {"101", "106"});
+        std::cout << "patients 101 and 106: " << two_patients.labels.size() << " beats\n";
+        nnf::BeatData first_ten = nnf::batch(nnf::shuffle(two_patients, 1), 0, 10);   // mixed up, then the first 10
+        std::cout << "10 shuffled classes:";
+        for (size_t i = 0; i < 10; ++i) {
+            std::cout << " " << "NSVFQ"[first_ten.labels[i]];
+        }
+        std::cout << "\n";
     } catch (const std::runtime_error& e) {
         std::cout << "skipped: " << e.what() << " (run scripts/download_mitdb.sh)\n";
     }

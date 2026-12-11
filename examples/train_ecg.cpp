@@ -1,0 +1,144 @@
+// Classify heartbeats from MIT-BIH into the 5 AAMI classes (N, S, V, F, Q) with a 1-D CNN.
+// Trained on 22 patients (DS1) and tested on 22 different patients (DS2), so the test score
+// shows how it does on people it has never seen.
+// Download the data first: sh scripts/download_mitdb.sh
+// Build in Release so it runs fast:
+//   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ./build/train_ecg
+
+#include <chrono>
+#include <iomanip>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include "nnf/tensor.h"
+#include "nnf/layers.h"
+#include "nnf/losses.h"
+#include "nnf/ecg.h"
+#include "nnf/optim.h"
+#include "nnf/save.h"
+
+// beat -> conv 1 (small shapes) -> relu -> pool -> conv 2 (combinations) -> relu -> pool -> 5 scores
+struct EcgCNN {
+    nnf::Conv1d conv1{1, 16, 7, 1};       //16 shape detectors, each 7 measurements long (about 0.02 s):
+                                          //{batch, 1, 270} -> {batch, 16, 264}
+    nnf::Conv1d conv2{16, 32, 7, 2};      //32 detectors, each reading all 16 maps:
+                                          //{batch, 16, 132} -> {batch, 32, 126}
+    nnf::Linear output{32 * 63, 5, 3};    //after pooling to 63 long, combine every map into 5 scores
+
+    nnf::Tensor forward(const nnf::Tensor& x) const {
+        size_t batch = x.shape()[0];
+        nnf::Tensor beats = x.reshape({batch, 1, 270});                              //1 lead: 1 channel
+        nnf::Tensor small = nnf::max_pool1d(nnf::relu(conv1.forward(beats)));       //{batch, 16, 132}
+        nnf::Tensor combined = nnf::max_pool1d(nnf::relu(conv2.forward(small)));    //{batch, 32, 63}
+        return output.forward(combined.reshape({batch, 32 * 63}));                   //flatten, then 5 scores
+    }
+
+    //every weight from all three layers, for the optimizer
+    std::vector<nnf::Tensor> parameters() const {
+        std::vector<nnf::Tensor> params = conv1.parameters();
+        for (const nnf::Tensor& p : conv2.parameters()) {
+            params.push_back(p);
+        }
+        for (const nnf::Tensor& p : output.parameters()) {
+            params.push_back(p);
+        }
+        return params;
+    }
+};
+
+//the 22 training patients and the 22 test patients (de Chazal et al. 2004, the usual split)
+//the 4 recordings with pacemakers (102, 104, 107, 217) are left out
+static const std::vector<std::string> ds1 = {"101", "106", "108", "109", "112", "114", "115", "116",
+                                             "118", "119", "122", "124", "201", "203", "205", "207",
+                                             "208", "209", "215", "220", "223", "230"};
+static const std::vector<std::string> ds2 = {"100", "103", "105", "111", "113", "117", "121", "123",
+                                             "200", "202", "210", "212", "213", "214", "219", "221",
+                                             "222", "228", "231", "232", "233", "234"};
+
+//confusion[true class][guessed class] = how many beats, checked 1,000 at a time
+static std::vector<std::vector<size_t>> confusion(const EcgCNN& net, const nnf::BeatData& data) {
+    std::vector<std::vector<size_t>> table(5, std::vector<size_t>(5, 0));
+    for (size_t start = 0; start < data.labels.size(); start += 1000) {
+        nnf::BeatData part = nnf::batch(data, start, 1000);
+        std::vector<size_t> guesses = nnf::argmax(net.forward(part.windows));
+        for (size_t i = 0; i < guesses.size(); ++i) {
+            table[part.labels[i]][guesses[i]] += 1;
+        }
+    }
+    return table;
+}
+
+//print the table, the overall accuracy, and for each class how many of its beats were caught
+static void report(const std::vector<std::vector<size_t>>& table) {
+    const char* names = "NSVFQ";
+    size_t correct = 0, total = 0;
+
+    std::cout << "               guessed:      N       S       V       F       Q    caught\n";
+    for (size_t t = 0; t < 5; ++t) {
+        size_t row_total = 0;
+        std::cout << "  true " << names[t] << "               ";
+        for (size_t g = 0; g < 5; ++g) {
+            std::cout << std::setw(8) << table[t][g];
+            row_total += table[t][g];
+        }
+        //caught (also called sensitivity): of all the real beats of this class, how many we called it
+        float caught = row_total > 0 ? static_cast<float>(table[t][t]) / static_cast<float>(row_total) : 0.0f;
+        std::cout << "    " << std::fixed << std::setprecision(1) << caught * 100.0f << "%\n";
+        correct += table[t][t];
+        total += row_total;
+    }
+    std::cout << "  overall accuracy " << std::setprecision(2)
+              << 100.0f * static_cast<float>(correct) / static_cast<float>(total) << "%\n";
+    std::cout << std::defaultfloat << std::setprecision(6);
+}
+
+int main() {
+    try {
+        nnf::BeatData train = nnf::load_patients("data/mitdb", ds1);
+        nnf::BeatData test = nnf::load_patients("data/mitdb", ds2);
+        std::cout << "training beats (DS1): " << train.labels.size() << ", test beats (DS2): " << test.labels.size() << "\n";
+
+        //everything here was fixed before looking at any test score: 5 epochs, Adam at 0.001,
+        //batches of 64, plain cross-entropy (every beat counts the same). no tuning on the test set
+        EcgCNN net;
+        nnf::Adam opt(net.parameters(), 0.001f);
+        size_t batch_size = 64;
+
+        for (int epoch = 1; epoch <= 5; ++epoch) {
+            std::chrono::steady_clock::time_point epoch_start = std::chrono::steady_clock::now();
+            nnf::BeatData shuffled = nnf::shuffle(train, epoch);
+
+            float loss_total = 0.0f;
+            size_t batches = 0;
+            for (size_t start = 0; start < train.labels.size(); start += batch_size) {
+                nnf::BeatData b = nnf::batch(shuffled, start, batch_size);
+
+                opt.zero_grad();
+                nnf::Tensor loss = nnf::cross_entropy(net.forward(b.windows), b.labels);
+                loss.backward();
+                opt.step();
+
+                loss_total += loss.sum();
+                batches += 1;
+            }
+
+            std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - epoch_start;
+            std::cout << "epoch " << epoch << ": average loss " << loss_total / static_cast<float>(batches)
+                      << " (" << seconds.count() << " seconds)\n";
+        }
+
+        //the training patients: how well it learned the people it saw
+        std::cout << "\non the training patients (DS1):\n";
+        report(confusion(net, train));
+
+        //the exam: 22 people it has never seen, checked once
+        std::cout << "\non new patients (DS2):\n";
+        report(confusion(net, test));
+
+        nnf::save_parameters(net.parameters(), "data/ecg_weights.txt");
+        std::cout << "saved the weights to data/ecg_weights.txt\n";
+    } catch (const std::runtime_error& e) {
+        std::cout << e.what() << " (run scripts/download_mitdb.sh first)\n";
+    }
+}

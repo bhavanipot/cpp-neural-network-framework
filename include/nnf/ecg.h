@@ -49,4 +49,15 @@ int aami_class(char symbol);
 //marks that aren't beats, and beats too close to the start or end for a full window, are skipped
 BeatData load_beats(const std::string& path, size_t before = 90, size_t after = 180);
 
+//load_beats for every recording in the list, joined into one table
+//e.g. load_patients("data/mitdb", {"101", "106"}) = 101's beats, then 106's
+BeatData load_patients(const std::string& folder, const std::vector<std::string>& records,
+                       size_t before = 90, size_t after = 180);
+
+//beats start, start + 1, ... as a smaller set, for training a few at a time (like MNIST's batch)
+BeatData batch(const BeatData& data, size_t start, size_t count);
+
+//the same beats and classes in a random order (each beat keeps its own class), like MNIST's shuffle
+BeatData shuffle(const BeatData& data, unsigned seed);
+
 }  // namespace nnf
