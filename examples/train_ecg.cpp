@@ -47,11 +47,18 @@ struct EcgCNN {
     }
 };
 
-//the 22 training patients and the 22 test patients (de Chazal et al. 2004, the usual split)
+//the usual split (de Chazal et al. 2004): 22 patients to learn from (DS1), 22 to test on (DS2)
 //the 4 recordings with pacemakers (102, 104, 107, 217) are left out
-static const std::vector<std::string> ds1 = {"101", "106", "108", "109", "112", "114", "115", "116",
-                                             "118", "119", "122", "124", "201", "203", "205", "207",
-                                             "208", "209", "215", "220", "223", "230"};
+//DS1 is split again: 4 of its patients are a validation set, never trained on, used to compare
+//choices (like adding timing or weights). they were picked for having S and V beats to measure
+//(295 S, 1,115 V), while leaving in training the patients it can't learn without:
+//  208 has 372 of DS1's 414 F beats
+//  118 has most of DS1's wide-but-normal beats (right bundle branch block, 'R'). with 118 in
+//  validation instead, training only had 124's, and 2,147 of 118's 2,165 normal beats were called V
+static const std::vector<std::string> train_patients = {"101", "106", "108", "109", "112", "114",
+                                                        "115", "116", "118", "122", "124", "203",
+                                                        "205", "207", "208", "209", "215", "230"};
+static const std::vector<std::string> validation_patients = {"119", "201", "220", "223"};
 static const std::vector<std::string> ds2 = {"100", "103", "105", "111", "113", "117", "121", "123",
                                              "200", "202", "210", "212", "213", "214", "219", "221",
                                              "222", "228", "231", "232", "233", "234"};
@@ -69,7 +76,11 @@ static std::vector<std::vector<size_t>> confusion(const EcgCNN& net, const nnf::
     return table;
 }
 
-//print the table, the overall accuracy, and for each class how many of its beats were caught
+//print the table, the overall accuracy, and two scores for each class:
+//  caught (sensitivity): of all the real beats of this class, how many we called it      (along a row)
+//  right when called (positive predictive value, PPV): of all the beats we called this class,
+//                     how many really were                                               (down a column)
+//both matter: calling every beat S would catch every S beat, but be right only ~2% of the time
 static void report(const std::vector<std::vector<size_t>>& table) {
     const char* names = "NSVFQ";
     size_t correct = 0, total = 0;
@@ -82,25 +93,41 @@ static void report(const std::vector<std::vector<size_t>>& table) {
             std::cout << std::setw(8) << table[t][g];
             row_total += table[t][g];
         }
-        //caught (also called sensitivity): of all the real beats of this class, how many we called it
         float caught = row_total > 0 ? static_cast<float>(table[t][t]) / static_cast<float>(row_total) : 0.0f;
         std::cout << "    " << std::fixed << std::setprecision(1) << caught * 100.0f << "%\n";
         correct += table[t][t];
         total += row_total;
     }
+
+    //right when called: one per column
+    std::cout << "  right when called      ";
+    for (size_t g = 0; g < 5; ++g) {
+        size_t column_total = 0;
+        for (size_t t = 0; t < 5; ++t) {
+            column_total += table[t][g];
+        }
+        float right = column_total > 0 ? static_cast<float>(table[g][g]) / static_cast<float>(column_total) : 0.0f;
+        std::cout << std::setw(7) << right * 100.0f << "%";
+    }
+    std::cout << "\n";
+
     std::cout << "  overall accuracy " << std::setprecision(2)
               << 100.0f * static_cast<float>(correct) / static_cast<float>(total) << "%\n";
     std::cout << std::defaultfloat << std::setprecision(6);
 }
 
-int main() {
-    try {
-        nnf::BeatData train = nnf::load_patients("data/mitdb", ds1);
-        nnf::BeatData test = nnf::load_patients("data/mitdb", ds2);
-        std::cout << "training beats (DS1): " << train.labels.size() << ", test beats (DS2): " << test.labels.size() << "\n";
+int main(int argc, char** argv) {
+    //the test patients (DS2) are only scored when asked: ./build/train_ecg final
+    //while choosing what to change, look at validation only, so DS2 stays an honest exam
+    bool final_exam = argc > 1 && std::string(argv[1]) == "final";
 
-        //everything here was fixed before looking at any test score: 5 epochs, Adam at 0.001,
-        //batches of 64, plain cross-entropy (every beat counts the same). no tuning on the test set
+    try {
+        nnf::BeatData train = nnf::load_patients("data/mitdb", train_patients);
+        nnf::BeatData validation = nnf::load_patients("data/mitdb", validation_patients);
+        std::cout << "training beats: " << train.labels.size() << " (18 patients), validation beats: "
+                  << validation.labels.size() << " (4 patients)\n";
+
+        //5 epochs, Adam at 0.001, batches of 64, plain cross-entropy (every beat counts the same)
         EcgCNN net;
         nnf::Adam opt(net.parameters(), 0.001f);
         size_t batch_size = 64;
@@ -129,12 +156,19 @@ int main() {
         }
 
         //the training patients: how well it learned the people it saw
-        std::cout << "\non the training patients (DS1):\n";
+        std::cout << "\non the training patients:\n";
         report(confusion(net, train));
 
-        //the exam: 22 people it has never seen, checked once
-        std::cout << "\non new patients (DS2):\n";
-        report(confusion(net, test));
+        //validation: 4 people it never trained on. this is the score to compare choices with
+        std::cout << "\non the validation patients:\n";
+        report(confusion(net, validation));
+
+        //the exam: 22 people it has never seen, only when asked, after the choices are made
+        if (final_exam) {
+            nnf::BeatData test = nnf::load_patients("data/mitdb", ds2);
+            std::cout << "\non new patients (DS2, " << test.labels.size() << " beats):\n";
+            report(confusion(net, test));
+        }
 
         nnf::save_parameters(net.parameters(), "data/ecg_weights.txt");
         std::cout << "saved the weights to data/ecg_weights.txt\n";
