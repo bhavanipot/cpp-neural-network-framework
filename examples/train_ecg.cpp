@@ -18,29 +18,43 @@
 #include "nnf/optim.h"
 #include "nnf/save.h"
 
-// beat -> conv 1 (small shapes) -> relu -> pool -> conv 2 (combinations) -> relu -> pool -> 5 scores
+// two kinds of evidence, added up into 5 scores:
+//  the shape:  beat -> conv 1 (small shapes) -> relu -> pool -> conv 2 (combinations) -> relu -> pool -> linear
+//  the timing: {gap before, gap after} -> linear
 struct EcgCNN {
     nnf::Conv1d conv1{1, 16, 7, 1};       //16 shape detectors, each 7 measurements long (about 0.02 s):
                                           //{batch, 1, 270} -> {batch, 16, 264}
     nnf::Conv1d conv2{16, 32, 7, 2};      //32 detectors, each reading all 16 maps:
                                           //{batch, 16, 132} -> {batch, 32, 126}
     nnf::Linear output{32 * 63, 5, 3};    //after pooling to 63 long, combine every map into 5 scores
+    nnf::Linear timing{2, 5, 4};          //the 2 timing numbers into 5 scores, e.g. "came early" -> more S
 
-    nnf::Tensor forward(const nnf::Tensor& x) const {
+    //shape scores + timing scores is the same as one linear layer on the shape numbers and the
+    //timing numbers joined together: w1·a + w2·b + w3·c = (w1·a + w2·b) + (w3·c)
+    nnf::Tensor forward(const nnf::Tensor& x, const nnf::Tensor& rr) const {
         size_t batch = x.shape()[0];
         nnf::Tensor beats = x.reshape({batch, 1, 270});                              //1 lead: 1 channel
         nnf::Tensor small = nnf::max_pool1d(nnf::relu(conv1.forward(beats)));       //{batch, 16, 132}
         nnf::Tensor combined = nnf::max_pool1d(nnf::relu(conv2.forward(small)));    //{batch, 32, 63}
-        return output.forward(combined.reshape({batch, 32 * 63}));                   //flatten, then 5 scores
+        nnf::Tensor shape_scores = output.forward(combined.reshape({batch, 32 * 63}));  //{batch, 5}
+        //feature scaling: the timing numbers all sit near 1 (early is 0.6, on time is 1), so the
+        //difference that matters is small, and a weight would need to grow to about 10 to use it.
+        //(ratio - 1) × 10 gives the same information in bigger units: on time 0, early -4, late +3.75
+        nnf::Tensor scaled_rr = (rr - 1.0f) * 10.0f;
+        nnf::Tensor timing_scores = timing.forward(scaled_rr);                           //{batch, 5}
+        return shape_scores + timing_scores;
     }
 
-    //every weight from all three layers, for the optimizer
+    //every weight from all four layers, for the optimizer
     std::vector<nnf::Tensor> parameters() const {
         std::vector<nnf::Tensor> params = conv1.parameters();
         for (const nnf::Tensor& p : conv2.parameters()) {
             params.push_back(p);
         }
         for (const nnf::Tensor& p : output.parameters()) {
+            params.push_back(p);
+        }
+        for (const nnf::Tensor& p : timing.parameters()) {
             params.push_back(p);
         }
         return params;
@@ -68,7 +82,7 @@ static std::vector<std::vector<size_t>> confusion(const EcgCNN& net, const nnf::
     std::vector<std::vector<size_t>> table(5, std::vector<size_t>(5, 0));
     for (size_t start = 0; start < data.labels.size(); start += 1000) {
         nnf::BeatData part = nnf::batch(data, start, 1000);
-        std::vector<size_t> guesses = nnf::argmax(net.forward(part.windows));
+        std::vector<size_t> guesses = nnf::argmax(net.forward(part.windows, part.rr));
         for (size_t i = 0; i < guesses.size(); ++i) {
             table[part.labels[i]][guesses[i]] += 1;
         }
@@ -142,7 +156,7 @@ int main(int argc, char** argv) {
                 nnf::BeatData b = nnf::batch(shuffled, start, batch_size);
 
                 opt.zero_grad();
-                nnf::Tensor loss = nnf::cross_entropy(net.forward(b.windows), b.labels);
+                nnf::Tensor loss = nnf::cross_entropy(net.forward(b.windows, b.rr), b.labels);
                 loss.backward();
                 opt.step();
 

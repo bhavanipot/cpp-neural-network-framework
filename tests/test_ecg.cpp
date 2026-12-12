@@ -175,6 +175,10 @@ static void test_load_beats() {
     //MLII: -0.145, 0, 1 mV. average = 0.855 / 3 = 0.285, so centred: -0.43, -0.285, 0.715
     check_tensor("beats window", beats.windows, {1, 3}, {-0.43f, -0.285f, 0.715f});
 
+    //timing: the beats are the V at 1 and the N at 2 (the '+' isn't a beat), so the usual gap is 1.
+    //the V has no beat before it (1, as if on time) and the N 1 after it: 1 / 1 = 1
+    check_tensor("beats timing", beats.rr, {1, 2}, {1, 1});
+
     //the same, but MLII is the second lead (like record 114): -0.065, -5.125, -1 mV
     //average = -6.19 / 3 = -2.063333, so centred: 1.998333, -3.061667, 1.063333
     write_tiny_record("212", 3243, 3, "V5", "MLII");
@@ -202,18 +206,46 @@ static void test_load_patients() {
     }
     check_tensor("load_patients rows", both.windows, {2, 3}, {-0.43f, -0.285f, 0.715f,
                                                               -0.43f, -0.285f, 0.715f});
+    check_tensor("load_patients timing", both.rr, {2, 2}, {1, 1, 1, 1});
 
     //no recordings at all: an empty table
     nnf::BeatData empty = nnf::load_patients(".", {});
     check_number("load_patients with no recordings", empty.labels.size(), 0.0f);
 }
 
+static void test_beat_timing() {
+    //beats at 0, 800, 1600, 2100, 3200, 4000, with a '+' mark at 1000 that isn't a beat
+    //gaps: 800, 800, 500, 1100, 800. usual gap: 4000 / 5 = 800
+    std::vector<nnf::Label> labels = {{0, 'N'}, {800, 'N'}, {1000, '+'}, {1600, 'N'},
+                                      {2100, 'A'}, {3200, 'N'}, {4000, 'N'}};
+    std::vector<float> timing = nnf::beat_timing(labels);
+    check_number("timing has 2 numbers per label", timing.size(), 14.0f);
+
+    //{gap before, gap after} ÷ 800 for each label
+    float expected[] = {1, 1,          //first beat: nothing before (1), 800 after
+                        1, 1,          //800 and 800
+                        1, 1,          //the '+': not a beat, left at 1
+                        1, 0.625f,     //800 before, 500 after
+                        0.625f, 1.375f,//the early A beat: 500 before, 1100 after
+                        1.375f, 1,     //1100 and 800
+                        1, 1};         //800 before, nothing after (1)
+    for (size_t i = 0; i < 14; ++i) {
+        check_number("timing " + std::to_string(i), timing[i], expected[i]);
+    }
+
+    //fewer than 2 beats: no gaps to measure, so everything stays 1
+    std::vector<float> one = nnf::beat_timing({{5, '+'}, {360, 'N'}});
+    check_number("timing with one beat", one[2] + one[3], 2.0f);
+}
+
 static void test_beat_batch_and_shuffle() {
-    //3 beats, 2 numbers each: row i is {i, i + 0.5}, with class i
-    nnf::BeatData data{Tensor::from_vector({0, 0.5f, 1, 1.5f, 2, 2.5f}, {3, 2}), {0, 1, 2}};
+    //3 beats, 2 numbers each: row i is {i, i + 0.5}, timing {i × 10, i × 10 + 1}, with class i
+    nnf::BeatData data{Tensor::from_vector({0, 0.5f, 1, 1.5f, 2, 2.5f}, {3, 2}),
+                       Tensor::from_vector({0, 1, 10, 11, 20, 21}, {3, 2}), {0, 1, 2}};
 
     nnf::BeatData middle = nnf::batch(data, 1, 1);
     check_tensor("beat batch", middle.windows, {1, 2}, {1, 1.5f});
+    check_tensor("beat batch timing", middle.rr, {1, 2}, {10, 11});
     check_number("beat batch class", middle.labels[0], 1.0f);
 
     nnf::BeatData last = nnf::batch(data, 2, 64);  //asking past the end gives what's left
@@ -227,6 +259,8 @@ static void test_beat_batch_and_shuffle() {
         float c = static_cast<float>(mixed.labels[i]);
         check_number("shuffle keeps beat and class together", mixed.windows.data()[i * 2], c);
         check_number("shuffle keeps the whole row", mixed.windows.data()[i * 2 + 1], c + 0.5f);
+        check_number("shuffle keeps the timing with its beat", mixed.rr.data()[i * 2], c * 10);
+        check_number("shuffle keeps both timing numbers", mixed.rr.data()[i * 2 + 1], c * 10 + 1);
         class_total += c;
     }
     check_number("shuffle keeps every beat", class_total, 3.0f);
@@ -240,6 +274,7 @@ int main() {
     test_aami_class();
     test_load_beats();
     test_load_patients();
+    test_beat_timing();
     test_beat_batch_and_shuffle();
 
     //tidy up the tiny files

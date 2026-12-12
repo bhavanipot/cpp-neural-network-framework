@@ -189,6 +189,41 @@ int aami_class(char symbol) {
     return -1;  //not a beat
 }
 
+// the timing of every beat, compared with the usual gap
+//beats at 0, 800, 1600, 2100, 3200, 4000: gaps 800, 800, 500, 1100, 800, usual gap 4000 / 5 = 800
+//so the beat at 2100 gets {500 / 800, 1100 / 800} = {0.625, 1.375}: it came early, then a long pause
+std::vector<float> beat_timing(const std::vector<Label>& labels) {
+    std::vector<float> timing(labels.size() * 2, 1.0f);  //start everything at 1 (on time)
+
+    //which labels are beats (marks like '+' aren't)
+    std::vector<size_t> beats;
+    for (size_t b = 0; b < labels.size(); ++b) {
+        if (aami_class(labels[b].symbol) >= 0)
+            beats.push_back(b);
+    }
+    if (beats.size() < 2)
+        return timing;  //no gaps to measure
+
+    //the usual gap: from the first beat to the last, shared out over the gaps between them
+    float first = static_cast<float>(labels[beats.front()].sample);
+    float last = static_cast<float>(labels[beats.back()].sample);
+    float usual = (last - first) / static_cast<float>(beats.size() - 1);
+
+    for (size_t i = 0; i < beats.size(); ++i) {
+        float here = static_cast<float>(labels[beats[i]].sample);
+        if (i > 0) {
+            float previous = static_cast<float>(labels[beats[i - 1]].sample);
+            timing[beats[i] * 2] = (here - previous) / usual;      //gap before
+        }
+        if (i + 1 < beats.size()) {
+            float next = static_cast<float>(labels[beats[i + 1]].sample);
+            timing[beats[i] * 2 + 1] = (next - here) / usual;      //gap after
+        }
+    }
+
+    return timing;
+}
+
 // cut out every beat: the label's position says where to copy from
 BeatData load_beats(const std::string& path, size_t before, size_t after) {
     EcgRecord record = load_record(path);
@@ -204,8 +239,11 @@ BeatData load_beats(const std::string& path, size_t before, size_t after) {
         throw std::runtime_error("load_beats: " + path + " has no MLII lead");
     const std::vector<float>& signal = record.leads[lead];
 
+    std::vector<float> timing = beat_timing(labels);  //2 numbers per label
+
     size_t width = before + after;
     std::vector<float> numbers;   //every window, one after another
+    std::vector<float> rr;        //every beat's 2 timing numbers, in the same order
     std::vector<size_t> classes;  //the class of each window, in the same order
 
     for (size_t b = 0; b < labels.size(); ++b) {
@@ -231,33 +269,42 @@ BeatData load_beats(const std::string& path, size_t before, size_t after) {
             numbers[numbers.size() - width + i] -= average;
         }
 
+        rr.push_back(timing[b * 2]);       //gap before
+        rr.push_back(timing[b * 2 + 1]);   //gap after
         classes.push_back(static_cast<size_t>(group));  //same slot as the window: row i goes with classes[i]
     }
 
-    return BeatData{Tensor::from_vector(numbers, {classes.size(), width}), classes};
+    return BeatData{Tensor::from_vector(numbers, {classes.size(), width}),
+                    Tensor::from_vector(rr, {classes.size(), 2}), classes};
 }
 
 // cut out the beats of every recording in the list, and stack them into one table
 BeatData load_patients(const std::string& folder, const std::vector<std::string>& records,
                        size_t before, size_t after) {
     std::vector<float> numbers;
+    std::vector<float> rr;
     std::vector<size_t> classes;
     size_t width = before + after;
 
     for (size_t r = 0; r < records.size(); ++r) {
         BeatData one = load_beats(folder + "/" + records[r], before, after);
 
-        //add this recording's rows and classes on the end
+        //add this recording's rows, timings and classes on the end
         const float* rows = one.windows.data();
         for (size_t i = 0; i < one.windows.numel(); ++i) {
             numbers.push_back(rows[i]);
+        }
+        const float* timings = one.rr.data();
+        for (size_t i = 0; i < one.rr.numel(); ++i) {
+            rr.push_back(timings[i]);
         }
         for (size_t i = 0; i < one.labels.size(); ++i) {
             classes.push_back(one.labels[i]);
         }
     }
 
-    return BeatData{Tensor::from_vector(numbers, {classes.size(), width}), classes};
+    return BeatData{Tensor::from_vector(numbers, {classes.size(), width}),
+                    Tensor::from_vector(rr, {classes.size(), 2}), classes};
 }
 
 // beats start, start + 1, ... (the last batch may be shorter)
@@ -266,15 +313,19 @@ BeatData batch(const BeatData& data, size_t start, size_t count) {
     size_t end = std::min(start + count, data.labels.size());
 
     std::vector<float> numbers;
+    std::vector<float> rr;
     std::vector<size_t> classes;
     for (size_t row = start; row < end; ++row) {
         for (size_t i = 0; i < width; ++i) {
             numbers.push_back(data.windows.data()[row * width + i]);
         }
+        rr.push_back(data.rr.data()[row * 2]);
+        rr.push_back(data.rr.data()[row * 2 + 1]);
         classes.push_back(data.labels[row]);
     }
 
-    return BeatData{Tensor::from_vector(numbers, {end - start, width}), classes};
+    return BeatData{Tensor::from_vector(numbers, {end - start, width}),
+                    Tensor::from_vector(rr, {end - start, 2}), classes};
 }
 
 // the same beats in a random order: order {0, 1, 2, 3} might become {2, 0, 3, 1}
@@ -290,19 +341,24 @@ BeatData shuffle(const BeatData& data, unsigned seed) {
     std::mt19937 generator(seed);
     std::shuffle(order.begin(), order.end(), generator);
 
-    //copy each beat and its class to their new place, together
+    //copy each beat, its timing and its class to their new place, together
     std::vector<float> numbers(count * width);
+    std::vector<float> rr(count * 2);
     std::vector<size_t> classes(count);
     const float* old_numbers = data.windows.data();
+    const float* old_rr = data.rr.data();
     for (size_t i = 0; i < count; ++i) {
         size_t from = order[i];
         for (size_t j = 0; j < width; ++j) {
             numbers[i * width + j] = old_numbers[from * width + j];
         }
+        rr[i * 2] = old_rr[from * 2];
+        rr[i * 2 + 1] = old_rr[from * 2 + 1];
         classes[i] = data.labels[from];
     }
 
-    return BeatData{Tensor::from_vector(numbers, {count, width}), classes};
+    return BeatData{Tensor::from_vector(numbers, {count, width}),
+                    Tensor::from_vector(rr, {count, 2}), classes};
 }
 
 }  // namespace nnf

@@ -465,6 +465,15 @@ int main() {
         }
         std::cout << "a normal beat (N, narrow)                         a V beat (wide, with a deep dip)\n";
 
+        // timing: an S beat looks normal but comes early, then a long pause (patient 220)
+        nnf::BeatData timed = nnf::load_beats("data/mitdb/220");
+        size_t an_n = 0, an_s = 0;
+        while (timed.labels[an_n] != 0) an_n++;
+        while (timed.labels[an_s] != 1) an_s++;
+        std::cout << "patient 220, gap before and after ÷ usual gap: N beat " << timed.rr.data()[an_n * 2] << ", "
+                  << timed.rr.data()[an_n * 2 + 1] << "   S beat " << timed.rr.data()[an_s * 2] << ", "
+                  << timed.rr.data()[an_s * 2 + 1] << "\n";   // N about 1, 1; S early, then a long pause
+
         // several patients joined into one table (train_ecg does this for all 22 training patients)
         nnf::BeatData two_patients = nnf::load_patients("data/mitdb", {"101", "106"});
         std::cout << "patients 101 and 106: " << two_patients.labels.size() << " beats\n";

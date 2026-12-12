@@ -31,8 +31,19 @@ std::vector<Label> load_labels(const std::string& path);
 // heartbeats cut out of a recording, and their classes (like MnistData, one row per beat)
 struct BeatData {
     Tensor windows;               //{count, before + after}: the signal around each beat, centred around 0, in mV
+    Tensor rr;                    //{count, 2}: each beat's timing, {gap before, gap after} ÷ the usual gap
     std::vector<size_t> labels;   //the class of each beat: 0 = N, 1 = S, 2 = V, 3 = F, 4 = Q
 };
+
+//the timing of every beat: how early or late it came, compared with the usual gap between beats
+//gives 2 numbers per label, in the same order: {gap before ÷ usual gap, gap after ÷ usual gap}
+//  usual gap = the average gap between beats over the whole recording
+//  1.0 = on time, 0.6 = came early (like an S beat), 1.4 = a long pause
+//marks that aren't beats (like '+') are skipped when measuring gaps, and get {1, 1}
+//the first beat has no gap before and the last has no gap after: those get 1 (as if on time)
+//(the usual gap uses the whole recording, and the gap after needs the next beat; a real-time
+//version would use an average of recent beats and wait for the next one)
+std::vector<float> beat_timing(const std::vector<Label>& labels);
 
 //the standard AAMI group for one of PhysioNet's beat letters:
 //  0 N: N L R e j   (normal, and beats that act normal)
@@ -47,6 +58,7 @@ int aami_class(char symbol);
 //`before` measurements before the beat's peak and `after` from the peak on
 //(90 and 180 = 0.25 s before and 0.5 s after, enough for the P wave before and the T wave after)
 //marks that aren't beats, and beats too close to the start or end for a full window, are skipped
+//each beat's timing (beat_timing) goes in rr, in the same row as its window
 BeatData load_beats(const std::string& path, size_t before = 90, size_t after = 180);
 
 //load_beats for every recording in the list, joined into one table
