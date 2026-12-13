@@ -18,6 +18,17 @@
 #include "nnf/ecg.h"
 #include "nnf/optim.h"
 #include "nnf/save.h"
+#include "afib_net.h"
+
+//how much of the signal each beat window shows: 90 samples (0.25 s) before the R peak, 180 after.
+//we tried 180 before (0.5 s), to show the whole P wave (an S beat's main clue). it didn't help S
+//(35.3% caught vs 38.0%) and V got worse (71.1% vs 82.6%): an early beat's window then often holds
+//the previous beat too, and the network mixed the two up. averaged over 3 runs
+static const size_t before = 90;
+static const size_t after = 180;
+static const size_t window = before + after;   //270
+//the window's length after conv1 (7 wide: 6 shorter), pool (half), conv2 (6 shorter), pool (half)
+static const size_t pooled = ((window - 6) / 2 - 6) / 2;   //63 for a 270 window
 
 // two kinds of evidence, added up into 5 scores:
 //  the shape:  beat -> conv 1 (small shapes) -> relu -> pool -> conv 2 (combinations) -> relu -> pool -> linear
@@ -34,17 +45,17 @@ struct EcgCNN {
     EcgCNN(unsigned seed)
         : conv1(1, 16, 7, seed * 10 + 1),
           conv2(16, 32, 7, seed * 10 + 2),
-          output(32 * 63, 5, seed * 10 + 3),
+          output(32 * pooled, 5, seed * 10 + 3),
           timing(2, 5, seed * 10 + 4) {}
 
     //shape scores + timing scores is the same as one linear layer on the shape numbers and the
     //timing numbers joined together: w1·a + w2·b + w3·c = (w1·a + w2·b) + (w3·c)
     nnf::Tensor forward(const nnf::Tensor& x, const nnf::Tensor& rr) const {
         size_t batch = x.shape()[0];
-        nnf::Tensor beats = x.reshape({batch, 1, 270});                              //1 lead: 1 channel
+        nnf::Tensor beats = x.reshape({batch, 1, window});                           //1 lead: 1 channel
         nnf::Tensor small = nnf::max_pool1d(nnf::relu(conv1.forward(beats)));       //{batch, 16, 132}
         nnf::Tensor combined = nnf::max_pool1d(nnf::relu(conv2.forward(small)));    //{batch, 32, 63}
-        nnf::Tensor shape_scores = output.forward(combined.reshape({batch, 32 * 63}));  //{batch, 5}
+        nnf::Tensor shape_scores = output.forward(combined.reshape({batch, 32 * pooled}));  //{batch, 5}
         //feature scaling: the timing numbers all sit near 1 (early is 0.6, on time is 1), so the
         //difference that matters is small, and a weight would need to grow to about 10 to use it.
         //(ratio - 1) × 10 gives the same information in bigger units: on time 0, early -4, late +3.75
@@ -105,11 +116,21 @@ static std::vector<float> class_weights(const std::vector<size_t>& labels, float
 }
 
 //confusion[true class][guessed class] = how many beats, checked 1,000 at a time
-static std::vector<std::vector<size_t>> confusion(const EcgCNN& net, const nnf::BeatData& data) {
+//with an AFib detector (afib not nullptr): when it says the rhythm is AFib, a beat the network
+//called S becomes N. in AFib there's no steady rhythm, so "came early" isn't evidence of an S beat
+static std::vector<std::vector<size_t>> confusion(const EcgCNN& net, const nnf::BeatData& data,
+                                                  const AfibNet* afib) {
     std::vector<std::vector<size_t>> table(5, std::vector<size_t>(5, 0));
     for (size_t start = 0; start < data.labels.size(); start += 1000) {
         nnf::BeatData part = nnf::batch(data, start, 1000);
         std::vector<size_t> guesses = nnf::argmax(net.forward(part.windows, part.rr));
+        if (afib != nullptr) {
+            std::vector<size_t> in_afib = nnf::argmax(afib->forward(part.recent));
+            for (size_t i = 0; i < guesses.size(); ++i) {
+                if (in_afib[i] == 1 && guesses[i] == 1)
+                    guesses[i] = 0;
+            }
+        }
         for (size_t i = 0; i < guesses.size(); ++i) {
             table[part.labels[i]][guesses[i]] += 1;
         }
@@ -231,8 +252,8 @@ int main(int argc, char** argv) {
     bool final_exam = argc > 1 && std::string(argv[1]) == "final";
 
     try {
-        nnf::BeatData train = nnf::load_patients("data/mitdb", train_patients);
-        nnf::BeatData validation = nnf::load_patients("data/mitdb", validation_patients);
+        nnf::BeatData train = nnf::load_patients("data/mitdb", train_patients, before, after);
+        nnf::BeatData validation = nnf::load_patients("data/mitdb", validation_patients, before, after);
         std::cout << "training beats: " << train.labels.size() << " (18 patients), validation beats: "
                   << validation.labels.size() << " (4 patients)\n";
 
@@ -246,26 +267,50 @@ int main(int argc, char** argv) {
         //tables together: the scores are then an average over the 3 runs
         size_t runs = 3;
         std::vector<std::vector<size_t>> validation_total(5, std::vector<size_t>(5, 0));
+        std::vector<std::vector<size_t>> validation_afib_total(5, std::vector<size_t>(5, 0));
         std::vector<std::vector<size_t>> test_total(5, std::vector<size_t>(5, 0));
+        std::vector<std::vector<size_t>> test_afib_total(5, std::vector<size_t>(5, 0));
+
+        //the AFib detector trained by train_afib, if it has been run
+        AfibNet afib(1);
+        bool have_afib = true;
+        try {
+            nnf::load_parameters(afib.parameters(), "data/afib_weights.txt");
+        } catch (const std::runtime_error&) {
+            have_afib = false;
+            std::cout << "no AFib detector yet (run ./build/train_afib first), so no AFib rule\n";
+        }
         //the test patients, loaded only for the exam (otherwise an empty table)
-        nnf::BeatData test = final_exam ? nnf::load_patients("data/mitdb", ds2) : nnf::batch(validation, 0, 0);
+        nnf::BeatData test = final_exam ? nnf::load_patients("data/mitdb", ds2, before, after) : nnf::batch(validation, 0, 0);
 
         for (size_t run = 1; run <= runs; ++run) {
             std::cout << "\nrun " << run << ":\n";
             EcgCNN net = train_network(train, weights, static_cast<unsigned>(run));
 
             //validation: 4 people it never trained on. this is the score to compare choices with
-            std::vector<std::vector<size_t>> table = confusion(net, validation);
-            std::cout << "  validation:";
+            std::vector<std::vector<size_t>> table = confusion(net, validation, nullptr);
+            std::cout << "  validation:              ";
             summary(table);
             add_table(validation_total, table);
+            if (have_afib) {
+                std::vector<std::vector<size_t>> afib_table = confusion(net, validation, &afib);
+                std::cout << "  validation, AFib rule:   ";
+                summary(afib_table);
+                add_table(validation_afib_total, afib_table);
+            }
 
             //the exam: 22 people it has never seen, only when asked, after the choices are made
             if (final_exam) {
-                std::vector<std::vector<size_t>> test_table = confusion(net, test);
-                std::cout << "  test:      ";
+                std::vector<std::vector<size_t>> test_table = confusion(net, test, nullptr);
+                std::cout << "  test:                    ";
                 summary(test_table);
                 add_table(test_total, test_table);
+                if (have_afib) {
+                    std::vector<std::vector<size_t>> test_afib_table = confusion(net, test, &afib);
+                    std::cout << "  test, AFib rule:         ";
+                    summary(test_afib_table);
+                    add_table(test_afib_total, test_afib_table);
+                }
             }
 
             nnf::save_parameters(net.parameters(), "data/ecg_weights_" + std::to_string(run) + ".txt");
@@ -273,10 +318,18 @@ int main(int argc, char** argv) {
 
         std::cout << "\non the validation patients, all " << runs << " runs added together:\n";
         report(validation_total);
+        if (have_afib) {
+            std::cout << "\nthe same, with the AFib rule:\n";
+            report(validation_afib_total);
+        }
 
         if (final_exam) {
             std::cout << "\non new patients (DS2, " << test.labels.size() << " beats), all " << runs << " runs added together:\n";
             report(test_total);
+            if (have_afib) {
+                std::cout << "\nthe same, with the AFib rule:\n";
+                report(test_afib_total);
+            }
         }
     } catch (const std::runtime_error& e) {
         std::cout << e.what() << " (run scripts/download_mitdb.sh first)\n";

@@ -22,16 +22,21 @@ EcgRecord load_record(const std::string& path);
 struct Label {
     size_t sample;  //where it is, counted in measurements from the start (sample 360 = 1 second in)
     char symbol;    //what it is, PhysioNet's letters: 'N' normal beat, 'V', 'A', ... and '+' for a rhythm change
+    std::string note = "";  //text the cardiologists added, e.g. "(AFIB" on a '+' where atrial fibrillation
+                            //starts, or "(N" where normal rhythm starts. empty for most marks
 };
 
 //read a recording's labels, e.g. load_labels("data/mitdb/100") reads 100.atr
 //keeps every mark, beats and non-beats; step 3 picks out the beats
-std::vector<Label> load_labels(const std::string& path);
+//extension: "atr" for the cardiologists' labels; other label files in the same format work too,
+//e.g. "qrs" for the AF Database's beat positions
+std::vector<Label> load_labels(const std::string& path, const std::string& extension = "atr");
 
 // heartbeats cut out of a recording, and their classes (like MnistData, one row per beat)
 struct BeatData {
     Tensor windows;               //{count, before + after}: the signal around each beat, centred around 0, in mV
     Tensor rr;                    //{count, 2}: each beat's timing, {gap before, gap after} ÷ the usual gap
+    Tensor recent;                //{count, 30}: the last 30 gaps up to each beat (recent_gaps), for the AFib detector
     std::vector<size_t> labels;   //the class of each beat: 0 = N, 1 = S, 2 = V, 3 = F, 4 = Q
 };
 
@@ -58,7 +63,8 @@ int aami_class(char symbol);
 //`before` measurements before the beat's peak and `after` from the peak on
 //(90 and 180 = 0.25 s before and 0.5 s after, enough for the P wave before and the T wave after)
 //marks that aren't beats, and beats too close to the start or end for a full window, are skipped
-//each beat's timing (beat_timing) goes in rr, in the same row as its window
+//each beat's timing (beat_timing) goes in rr, and its last 30 gaps (recent_gaps) in recent,
+//in the same row as its window
 BeatData load_beats(const std::string& path, size_t before = 90, size_t after = 180);
 
 //load_beats for every recording in the list, joined into one table
@@ -71,5 +77,41 @@ BeatData batch(const BeatData& data, size_t start, size_t count);
 
 //the same beats and classes in a random order (each beat keeps its own class), like MNIST's shuffle
 BeatData shuffle(const BeatData& data, unsigned seed);
+
+// ---- atrial fibrillation (AFib): a rhythm, seen over many beats ----
+
+//for each label in `beats`: 1 if it's inside an AFib episode, 0 if not, going by the
+//cardiologists' rhythm notes in `notes` ("(AFIB" starts an episode, any other note like "(N" ends it)
+//beats and notes can come from the same file (MIT-BIH .atr) or different ones (AF Database .qrs and .atr)
+std::vector<size_t> afib_flags(const std::vector<Label>& beats, const std::vector<Label>& notes);
+
+//for each label: the last `count` gaps between beats up to it (oldest first), each ÷ their
+//average, so 1 = an average gap, whatever the heart rate:
+//  steady: 1.00 1.01 0.99 1.02 ...      AFib: 0.62 1.12 0.81 1.37 ...
+//count numbers per label. marks that aren't beats get all 1s, and so do the missing gaps of
+//the first beats (fewer than `count` gaps before them)
+std::vector<float> recent_gaps(const std::vector<Label>& labels, size_t count);
+
+// stretches of rhythm and whether each is AFib, for training an AFib detector
+struct RhythmData {
+    Tensor gaps;                  //{count, gap_count}: the recent gaps up to each beat (recent_gaps)
+    std::vector<size_t> labels;   //1 = in AFib, 0 = not
+};
+
+//one row per beat (every `every`-th beat, starting once there are `gap_count` gaps to look at):
+//its recent gaps, and whether the cardiologists marked it as AFib
+//beats come from path.beat_extension, the rhythm notes from path.atr, e.g.
+//  load_rhythm("data/afdb/04015", "qrs", 5)    the AF Database: beats in .qrs, notes in .atr
+//  load_rhythm("data/mitdb/201", "atr", 1)     MIT-BIH: both in .atr
+RhythmData load_rhythm(const std::string& path, const std::string& beat_extension, size_t every,
+                       size_t gap_count = 30);
+
+//load_rhythm for every recording in the list, joined into one table
+RhythmData load_rhythms(const std::string& folder, const std::vector<std::string>& records,
+                        const std::string& beat_extension, size_t every, size_t gap_count = 30);
+
+//rows start, start + 1, ... and a random order, like the BeatData ones
+RhythmData batch(const RhythmData& data, size_t start, size_t count);
+RhythmData shuffle(const RhythmData& data, unsigned seed);
 
 }  // namespace nnf

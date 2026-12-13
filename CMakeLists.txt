@@ -36,6 +36,9 @@ target_link_libraries(show_ecg PRIVATE nnf)
 add_executable(train_ecg examples/train_ecg.cpp)
 target_link_libraries(train_ecg PRIVATE nnf)
 
+add_executable(train_afib examples/train_afib.cpp)
+target_link_libraries(train_afib PRIVATE nnf)
+
 # tests: run with ctest --test-dir build
 enable_testing()
 add_executable(test_tensor tests/test_tensor.cpp)

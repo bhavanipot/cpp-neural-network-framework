@@ -179,6 +179,10 @@ static void test_load_beats() {
     //the V has no beat before it (1, as if on time) and the N 1 after it: 1 / 1 = 1
     check_tensor("beats timing", beats.rr, {1, 2}, {1, 1});
 
+    //recent gaps: the V is the first beat, so it has no gaps yet: 30 ones
+    check_number("beats recent gaps: 30 per beat", beats.recent.shape()[1], 30.0f);
+    check_number("beats recent gaps: first beat all 1", nnf::batch(beats, 0, 1).recent.sum(), 30.0f);
+
     //the same, but MLII is the second lead (like record 114): -0.065, -5.125, -1 mV
     //average = -6.19 / 3 = -2.063333, so centred: 1.998333, -3.061667, 1.063333
     write_tiny_record("212", 3243, 3, "V5", "MLII");
@@ -239,13 +243,16 @@ static void test_beat_timing() {
 }
 
 static void test_beat_batch_and_shuffle() {
-    //3 beats, 2 numbers each: row i is {i, i + 0.5}, timing {i × 10, i × 10 + 1}, with class i
+    //3 beats, 2 numbers each: row i is {i, i + 0.5}, timing {i × 10, i × 10 + 1},
+    //recent gaps {i × 100} (just 1 per beat here), with class i
     nnf::BeatData data{Tensor::from_vector({0, 0.5f, 1, 1.5f, 2, 2.5f}, {3, 2}),
-                       Tensor::from_vector({0, 1, 10, 11, 20, 21}, {3, 2}), {0, 1, 2}};
+                       Tensor::from_vector({0, 1, 10, 11, 20, 21}, {3, 2}),
+                       Tensor::from_vector({0, 100, 200}, {3, 1}), {0, 1, 2}};
 
     nnf::BeatData middle = nnf::batch(data, 1, 1);
     check_tensor("beat batch", middle.windows, {1, 2}, {1, 1.5f});
     check_tensor("beat batch timing", middle.rr, {1, 2}, {10, 11});
+    check_tensor("beat batch recent gaps", middle.recent, {1, 1}, {100});
     check_number("beat batch class", middle.labels[0], 1.0f);
 
     nnf::BeatData last = nnf::batch(data, 2, 64);  //asking past the end gives what's left
@@ -261,9 +268,91 @@ static void test_beat_batch_and_shuffle() {
         check_number("shuffle keeps the whole row", mixed.windows.data()[i * 2 + 1], c + 0.5f);
         check_number("shuffle keeps the timing with its beat", mixed.rr.data()[i * 2], c * 10);
         check_number("shuffle keeps both timing numbers", mixed.rr.data()[i * 2 + 1], c * 10 + 1);
+        check_number("shuffle keeps the recent gaps with their beat", mixed.recent.data()[i], c * 100);
         class_total += c;
     }
     check_number("shuffle keeps every beat", class_total, 3.0f);
+}
+
+static void test_label_notes() {
+    //the tiny labels file: '+' at 18 is followed by the text "(N", which becomes its note
+    write_tiny_labels(false);
+    std::vector<nnf::Label> labels = nnf::load_labels("tiny-ecg");
+    if (labels.size() != 5) {
+        fail("label notes: expected 5 labels");
+        return;
+    }
+    if (labels[0].note != "(N")
+        fail("the '+' should have the note (N, got '" + labels[0].note + "'");
+    for (size_t i = 1; i < 5; ++i) {
+        if (!labels[i].note.empty())
+            fail("label " + std::to_string(i) + " should have no note");
+    }
+
+    //another extension: there's no tiny-ecg.qrs
+    try {
+        nnf::load_labels("tiny-ecg", "qrs");
+        fail("load_labels with a missing .qrs file should throw");
+    } catch (const std::runtime_error&) {}
+}
+
+static void test_afib_flags() {
+    //beats at 100, 200, 300, 400, 500. normal rhythm from 0, AFib from 250, normal again from 450
+    std::vector<nnf::Label> beats = {{100, 'N'}, {200, 'N'}, {300, 'N'}, {400, 'N'}, {500, 'N'}};
+    std::vector<nnf::Label> notes = {{0, '+', "(N"}, {250, '+', "(AFIB"}, {450, '+', "(N"}};
+    std::vector<size_t> flags = nnf::afib_flags(beats, notes);
+    size_t expected[] = {0, 0, 1, 1, 0};
+    for (size_t i = 0; i < 5; ++i) {
+        check_number("afib flag " + std::to_string(i), flags[i], static_cast<float>(expected[i]));
+    }
+
+    //a note at the same moment as a beat counts for that beat; marks without notes change nothing
+    std::vector<nnf::Label> notes2 = {{200, '+', "(AFIB"}, {300, '~'}};
+    std::vector<size_t> flags2 = nnf::afib_flags(beats, notes2);
+    check_number("afib note on a beat", flags2[1], 1.0f);
+    check_number("a mark without a note changes nothing", flags2[2], 1.0f);
+}
+
+static void test_recent_gaps() {
+    //beats at 0, 800, 1600, 2100, and a '+' at 1000 that isn't a beat. last 3 gaps, ÷ their average
+    std::vector<nnf::Label> labels = {{0, 'N'}, {800, 'N'}, {1000, '+'}, {1600, 'N'}, {2100, 'A'}};
+    std::vector<float> gaps = nnf::recent_gaps(labels, 3);
+    check_number("recent gaps: 3 per label", gaps.size(), 15.0f);
+
+    //the beat at 2100: gaps 800, 800, 500, average 700
+    check_number("recent gap 1", gaps[4 * 3], 800.0f / 700.0f);
+    check_number("recent gap 2", gaps[4 * 3 + 1], 800.0f / 700.0f);
+    check_number("recent gap 3", gaps[4 * 3 + 2], 500.0f / 700.0f);
+
+    //the first beat has no gaps, and the '+' isn't a beat: all 1s
+    check_number("first beat: no gaps", gaps[0] + gaps[1] + gaps[2], 3.0f);
+    check_number("the + mark: all 1s", gaps[6] + gaps[7] + gaps[8], 3.0f);
+
+    //fewer gaps than asked for: beats at 0, 400, 1200 -> gaps 400, 800, average 600,
+    //written at the end of the row, with the missing one at the front left at 1
+    std::vector<float> short_gaps = nnf::recent_gaps({{0, 'N'}, {400, 'N'}, {1200, 'N'}}, 3);
+    check_number("missing gap at the front", short_gaps[6], 1.0f);
+    check_number("older gap", short_gaps[7], 400.0f / 600.0f);
+    check_number("newest gap", short_gaps[8], 800.0f / 600.0f);
+}
+
+static void test_load_rhythm() {
+    //the tiny labels file as both beats and notes: beats N 77, V 370, N 100400, A 100635,
+    //and the note "(N" at 18, so nothing is AFib. with 2 gaps per row, rows start at the 3rd beat
+    write_tiny_labels(false);
+    nnf::RhythmData rhythm = nnf::load_rhythm("tiny-ecg", "atr", 1, 2);
+    check_number("rhythm rows", rhythm.labels.size(), 2.0f);
+    if (rhythm.labels.size() != 2)
+        return;
+    check_number("rhythm not AFib", rhythm.labels[0] + rhythm.labels[1], 0.0f);
+
+    //the beat at 100400: gaps 293 and 100030, average 50161.5
+    check_tensor("rhythm gaps", nnf::batch(rhythm, 0, 1).gaps, {1, 2},
+                 {293.0f / 50161.5f, 100030.0f / 50161.5f});
+
+    //shuffling keeps every row with its answer
+    nnf::RhythmData mixed = nnf::shuffle(rhythm, 3);
+    check_number("rhythm shuffle keeps the count", mixed.labels.size(), 2.0f);
 }
 
 int main() {
@@ -276,6 +365,10 @@ int main() {
     test_load_patients();
     test_beat_timing();
     test_beat_batch_and_shuffle();
+    test_label_notes();
+    test_afib_flags();
+    test_recent_gaps();
+    test_load_rhythm();
 
     //tidy up the tiny files
     std::remove("tiny-ecg.hea");

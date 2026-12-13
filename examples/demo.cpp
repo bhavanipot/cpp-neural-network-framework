@@ -1,3 +1,4 @@
+#include <iomanip>
 #include <iostream>
 #include "nnf/tensor.h"
 #include "nnf/optim.h"
@@ -473,6 +474,18 @@ int main() {
         std::cout << "patient 220, gap before and after ÷ usual gap: N beat " << timed.rr.data()[an_n * 2] << ", "
                   << timed.rr.data()[an_n * 2 + 1] << "   S beat " << timed.rr.data()[an_s * 2] << ", "
                   << timed.rr.data()[an_s * 2 + 1] << "\n";   // N about 1, 1; S early, then a long pause
+
+        // AFib: the last 30 gaps, ÷ their average. steady in 220, all over the place in 201's AFib
+        nnf::BeatData afib_patient = nnf::load_beats("data/mitdb/201");
+        std::cout << "last 8 gaps before a beat, patient 220 (steady):";
+        for (size_t k = 22; k < 30; ++k) {
+            std::cout << " " << std::setprecision(2) << timed.recent.data()[200 * 30 + k];
+        }
+        std::cout << "\nlast 8 gaps before a beat, patient 201 (AFib):  ";
+        for (size_t k = 22; k < 30; ++k) {
+            std::cout << " " << std::setprecision(2) << afib_patient.recent.data()[200 * 30 + k];
+        }
+        std::cout << std::setprecision(6) << "\n";
 
         // several patients joined into one table (train_ecg does this for all 22 training patients)
         nnf::BeatData two_patients = nnf::load_patients("data/mitdb", {"101", "106"});

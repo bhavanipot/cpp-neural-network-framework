@@ -261,3 +261,25 @@ Where we are now, on the validation patients, all 3 runs added together:
 Compared with the start of this step (10.5% of S caught), timing and weights really do help
 S, just less than one lucky run said: about 38%, not 65%. And the false S alarms in AFib are
 still the main problem. The next step tries a proper AFib detector for that.
+
+### E: a longer look before the beat (tried after step 7, didn't help)
+
+An S beat's main clue is its P wave, the small bump from the top of the heart just before the
+beat. Our window only shows 90 samples (0.25 s) before the R peak, which often cuts it off. So
+we tried 180 before (0.5 s), keeping 180 after. The window and the network sizes now come from
+`before` and `after` at the top of `train_ecg.cpp`, so trying a size is a one-line change.
+
+On the validation patients, 3 runs added together:
+
+| window before the beat | S caught | S right when called | N right | V caught | V right when called |
+|---|---|---|---|---|---|
+| 90 samples (0.25 s) | 38.0% | 20.8% | 91.8% | 82.6% | 89.9% |
+| 180 samples (0.5 s) | 35.3% | 24.5% | 93.4% | 71.1% | 85.3% |
+
+S didn't get better, and V got clearly worse. Our guess at why: an S beat comes early, so the
+previous beat is close. With 0.5 s before, the previous beat's spike often lands inside the
+window, so the window holds two beats, and the network can't tell which one it's meant to
+label. 233 S beats were called V, and 814 V beats were called N (against 560 before).
+
+So we went back to 90 before. Seeing the P wave would need the network to know where the
+previous beat ends, not just a bigger window.

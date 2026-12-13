@@ -29,6 +29,13 @@ which asks us to credit:
 - Goldberger A, et al. PhysioBank, PhysioToolkit, and PhysioNet: Components of a new research
   resource for complex physiologic signals. *Circulation* 101(23):e215-e220 (2000).
 
+For the AFib detector (step 7) we also use the label files of the
+[MIT-BIH Atrial Fibrillation Database](https://physionet.org/content/afdb/1.0.0/), fetched by
+`scripts/download_afdb.sh`, under the same license. It asks us to credit:
+
+- Moody GB, Mark RG. A new method for detecting atrial fibrillation using R-R intervals.
+  *Computers in Cardiology* 10:227-230 (1983).
+
 ## What we predict
 
 For each heartbeat, which of these 5 groups it belongs to (the standard AAMI groups):
@@ -52,4 +59,5 @@ Each step has its own page, written as we build it.
 4. [1-D convolution](04-1d-convolution.md) - filters that slide along time instead of across a picture
 5. [Splitting by patient](05-splitting-by-patient.md) - train on some people, test on people the model has never seen
 6. [Validation, timing and weights](06-timing-and-weights.md) - so the rare beats count
-7. Real-time demo - play a recording at its true speed and label beats as they come in
+7. [An AFib detector](07-afib-detector.md) - a small network that spots atrial fibrillation from the last 30 gaps
+8. Real-time demo - play a recording at its true speed and label beats as they come in

@@ -125,10 +125,11 @@ static const std::string symbols = " NLRaVFJASEj/Q~ | sT*D\"=pB^t+u?![]en@xf()r"
 //each number = kind × 1024 + gap
 //  kind (top 6 bits) = what the mark is, e.g. 1 = N
 //  gap (bottom 10 bits) = how many measurements since the previous mark
-std::vector<Label> load_labels(const std::string& path) {
-    std::ifstream file(path + ".atr", std::ios::binary);
+std::vector<Label> load_labels(const std::string& path, const std::string& extension) {
+    std::string file_name = path + "." + extension;
+    std::ifstream file(file_name, std::ios::binary);
     if (!file)
-        throw std::runtime_error("load_labels: can't open " + path + ".atr");
+        throw std::runtime_error("load_labels: can't open " + file_name);
     std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
     std::vector<Label> labels;
@@ -145,10 +146,20 @@ std::vector<Label> load_labels(const std::string& path) {
 
         if (kind == 63) {
             //some text follows (e.g. "(N" = normal rhythm starts), gap is its length
-            //it's padded to an even number of bytes; we skip it
+            //it's padded to an even number of bytes
+            if (i + gap + gap % 2 > bytes.size())
+                throw std::runtime_error("load_labels: " + file_name + " ends in the middle of a text mark");
+
+            //the text belongs to the mark just before it: keep it as that mark's note,
+            //stopping at a 0 byte if there is one ("(N" then 0)
+            std::string text;
+            for (int t = 0; t < gap && bytes[i + t] != 0; ++t) {
+                text += static_cast<char>(bytes[i + t]);
+            }
+            if (!labels.empty())
+                labels.back().note = text;
+
             i += gap + gap % 2;
-            if (i > bytes.size())
-                throw std::runtime_error("load_labels: " + path + ".atr ends in the middle of a text mark");
             continue;
         }
 
@@ -156,7 +167,7 @@ std::vector<Label> load_labels(const std::string& path) {
             //the gap was too big for 10 bits: the real gap is in the next 4 bytes,
             //as two 2-byte numbers, the high half first
             if (i + 4 > bytes.size())
-                throw std::runtime_error("load_labels: " + path + ".atr ends in the middle of a long gap");
+                throw std::runtime_error("load_labels: " + file_name + " ends in the middle of a long gap");
             size_t high = bytes[i] + bytes[i + 1] * 256;
             size_t low = bytes[i + 2] + bytes[i + 3] * 256;
             time += high * 65536 + low;
@@ -225,6 +236,7 @@ std::vector<float> beat_timing(const std::vector<Label>& labels) {
 }
 
 // cut out every beat: the label's position says where to copy from
+//(recent_gaps is written further down, in the AFib part; it's declared in ecg.h, so it can be used here)
 BeatData load_beats(const std::string& path, size_t before, size_t after) {
     EcgRecord record = load_record(path);
     std::vector<Label> labels = load_labels(path);
@@ -240,10 +252,12 @@ BeatData load_beats(const std::string& path, size_t before, size_t after) {
     const std::vector<float>& signal = record.leads[lead];
 
     std::vector<float> timing = beat_timing(labels);  //2 numbers per label
+    std::vector<float> gaps = recent_gaps(labels, 30);  //30 numbers per label
 
     size_t width = before + after;
     std::vector<float> numbers;   //every window, one after another
     std::vector<float> rr;        //every beat's 2 timing numbers, in the same order
+    std::vector<float> recent;    //every beat's last 30 gaps, in the same order
     std::vector<size_t> classes;  //the class of each window, in the same order
 
     for (size_t b = 0; b < labels.size(); ++b) {
@@ -271,11 +285,15 @@ BeatData load_beats(const std::string& path, size_t before, size_t after) {
 
         rr.push_back(timing[b * 2]);       //gap before
         rr.push_back(timing[b * 2 + 1]);   //gap after
+        for (size_t k = 0; k < 30; ++k) {
+            recent.push_back(gaps[b * 30 + k]);
+        }
         classes.push_back(static_cast<size_t>(group));  //same slot as the window: row i goes with classes[i]
     }
 
     return BeatData{Tensor::from_vector(numbers, {classes.size(), width}),
-                    Tensor::from_vector(rr, {classes.size(), 2}), classes};
+                    Tensor::from_vector(rr, {classes.size(), 2}),
+                    Tensor::from_vector(recent, {classes.size(), 30}), classes};
 }
 
 // cut out the beats of every recording in the list, and stack them into one table
@@ -283,6 +301,7 @@ BeatData load_patients(const std::string& folder, const std::vector<std::string>
                        size_t before, size_t after) {
     std::vector<float> numbers;
     std::vector<float> rr;
+    std::vector<float> recent;
     std::vector<size_t> classes;
     size_t width = before + after;
 
@@ -298,13 +317,18 @@ BeatData load_patients(const std::string& folder, const std::vector<std::string>
         for (size_t i = 0; i < one.rr.numel(); ++i) {
             rr.push_back(timings[i]);
         }
+        const float* gaps = one.recent.data();
+        for (size_t i = 0; i < one.recent.numel(); ++i) {
+            recent.push_back(gaps[i]);
+        }
         for (size_t i = 0; i < one.labels.size(); ++i) {
             classes.push_back(one.labels[i]);
         }
     }
 
     return BeatData{Tensor::from_vector(numbers, {classes.size(), width}),
-                    Tensor::from_vector(rr, {classes.size(), 2}), classes};
+                    Tensor::from_vector(rr, {classes.size(), 2}),
+                    Tensor::from_vector(recent, {classes.size(), 30}), classes};
 }
 
 // beats start, start + 1, ... (the last batch may be shorter)
@@ -312,8 +336,10 @@ BeatData batch(const BeatData& data, size_t start, size_t count) {
     size_t width = data.windows.shape()[1];
     size_t end = std::min(start + count, data.labels.size());
 
+    size_t gap_count = data.recent.shape()[1];
     std::vector<float> numbers;
     std::vector<float> rr;
+    std::vector<float> recent;
     std::vector<size_t> classes;
     for (size_t row = start; row < end; ++row) {
         for (size_t i = 0; i < width; ++i) {
@@ -321,11 +347,15 @@ BeatData batch(const BeatData& data, size_t start, size_t count) {
         }
         rr.push_back(data.rr.data()[row * 2]);
         rr.push_back(data.rr.data()[row * 2 + 1]);
+        for (size_t i = 0; i < gap_count; ++i) {
+            recent.push_back(data.recent.data()[row * gap_count + i]);
+        }
         classes.push_back(data.labels[row]);
     }
 
     return BeatData{Tensor::from_vector(numbers, {end - start, width}),
-                    Tensor::from_vector(rr, {end - start, 2}), classes};
+                    Tensor::from_vector(rr, {end - start, 2}),
+                    Tensor::from_vector(recent, {end - start, gap_count}), classes};
 }
 
 // the same beats in a random order: order {0, 1, 2, 3} might become {2, 0, 3, 1}
@@ -341,12 +371,15 @@ BeatData shuffle(const BeatData& data, unsigned seed) {
     std::mt19937 generator(seed);
     std::shuffle(order.begin(), order.end(), generator);
 
-    //copy each beat, its timing and its class to their new place, together
+    //copy each beat, its timing, its recent gaps and its class to their new place, together
+    size_t gap_count = data.recent.shape()[1];
     std::vector<float> numbers(count * width);
     std::vector<float> rr(count * 2);
+    std::vector<float> recent(count * gap_count);
     std::vector<size_t> classes(count);
     const float* old_numbers = data.windows.data();
     const float* old_rr = data.rr.data();
+    const float* old_recent = data.recent.data();
     for (size_t i = 0; i < count; ++i) {
         size_t from = order[i];
         for (size_t j = 0; j < width; ++j) {
@@ -354,11 +387,152 @@ BeatData shuffle(const BeatData& data, unsigned seed) {
         }
         rr[i * 2] = old_rr[from * 2];
         rr[i * 2 + 1] = old_rr[from * 2 + 1];
+        for (size_t j = 0; j < gap_count; ++j) {
+            recent[i * gap_count + j] = old_recent[from * gap_count + j];
+        }
         classes[i] = data.labels[from];
     }
 
     return BeatData{Tensor::from_vector(numbers, {count, width}),
-                    Tensor::from_vector(rr, {count, 2}), classes};
+                    Tensor::from_vector(rr, {count, 2}),
+                    Tensor::from_vector(recent, {count, gap_count}), classes};
+}
+
+// ---- atrial fibrillation ----
+
+// walk through the beats and the notes together, in time order, remembering the latest rhythm
+//notes "(N" at 0, "(AFIB" at 5000, "(N" at 9000: beats from 5000 up to 9000 are AFib
+std::vector<size_t> afib_flags(const std::vector<Label>& beats, const std::vector<Label>& notes) {
+    std::vector<size_t> flags(beats.size(), 0);
+    size_t in_afib = 0;  //the rhythm right now
+    size_t n = 0;        //the next note to look at
+
+    for (size_t b = 0; b < beats.size(); ++b) {
+        //use every note up to this beat
+        while (n < notes.size() && notes[n].sample <= beats[b].sample) {
+            if (!notes[n].note.empty())
+                in_afib = notes[n].note == "(AFIB" ? 1 : 0;
+            n += 1;
+        }
+        flags[b] = in_afib;
+    }
+    return flags;
+}
+
+// the last `count` gaps up to each beat, ÷ their average
+//beats at 0, 800, 1600, 2100 with count 3: the beat at 2100 has gaps 800, 800, 500,
+//average 700, so 1.143, 1.143, 0.714
+std::vector<float> recent_gaps(const std::vector<Label>& labels, size_t count) {
+    std::vector<float> result(labels.size() * count, 1.0f);  //start everything at 1 (an average gap)
+
+    //which labels are beats (marks like '+' aren't)
+    std::vector<size_t> beats;
+    for (size_t b = 0; b < labels.size(); ++b) {
+        if (aami_class(labels[b].symbol) >= 0)
+            beats.push_back(b);
+    }
+
+    for (size_t i = 1; i < beats.size(); ++i) {
+        //gaps that end at beat i, i - 1, ... (as many as there are, up to count)
+        size_t available = i < count ? i : count;
+        float total = 0.0f;
+        for (size_t k = 0; k < available; ++k) {
+            size_t j = i - k;  //the gap from beat j - 1 to beat j
+            total += static_cast<float>(labels[beats[j]].sample - labels[beats[j - 1]].sample);
+        }
+        float average = total / static_cast<float>(available);
+
+        //write them oldest first, at the end of this label's row (the front stays 1 if there were fewer)
+        float* row = &result[beats[i] * count];
+        for (size_t k = 0; k < available; ++k) {
+            size_t j = i - k;
+            float gap = static_cast<float>(labels[beats[j]].sample - labels[beats[j - 1]].sample);
+            row[count - 1 - k] = gap / average;
+        }
+    }
+    return result;
+}
+
+RhythmData load_rhythm(const std::string& path, const std::string& beat_extension, size_t every,
+                       size_t gap_count) {
+    //the beats only (in .atr there are also marks like '+')
+    std::vector<Label> all = load_labels(path, beat_extension);
+    std::vector<Label> beats;
+    for (size_t b = 0; b < all.size(); ++b) {
+        if (aami_class(all[b].symbol) >= 0)
+            beats.push_back(all[b]);
+    }
+    std::vector<Label> notes = load_labels(path, "atr");
+
+    std::vector<float> gaps = recent_gaps(beats, gap_count);
+    std::vector<size_t> flags = afib_flags(beats, notes);
+
+    //keep every `every`-th beat that has a full set of gaps before it
+    std::vector<float> rows;
+    std::vector<size_t> answers;
+    for (size_t b = gap_count; b < beats.size(); b += every) {
+        for (size_t k = 0; k < gap_count; ++k) {
+            rows.push_back(gaps[b * gap_count + k]);
+        }
+        answers.push_back(flags[b]);
+    }
+    return RhythmData{Tensor::from_vector(rows, {answers.size(), gap_count}), answers};
+}
+
+RhythmData load_rhythms(const std::string& folder, const std::vector<std::string>& records,
+                        const std::string& beat_extension, size_t every, size_t gap_count) {
+    std::vector<float> rows;
+    std::vector<size_t> answers;
+    for (size_t r = 0; r < records.size(); ++r) {
+        RhythmData one = load_rhythm(folder + "/" + records[r], beat_extension, every, gap_count);
+        const float* numbers = one.gaps.data();
+        for (size_t i = 0; i < one.gaps.numel(); ++i) {
+            rows.push_back(numbers[i]);
+        }
+        for (size_t i = 0; i < one.labels.size(); ++i) {
+            answers.push_back(one.labels[i]);
+        }
+    }
+    return RhythmData{Tensor::from_vector(rows, {answers.size(), gap_count}), answers};
+}
+
+RhythmData batch(const RhythmData& data, size_t start, size_t count) {
+    size_t width = data.gaps.shape()[1];
+    size_t end = std::min(start + count, data.labels.size());
+
+    std::vector<float> rows;
+    std::vector<size_t> answers;
+    for (size_t row = start; row < end; ++row) {
+        for (size_t i = 0; i < width; ++i) {
+            rows.push_back(data.gaps.data()[row * width + i]);
+        }
+        answers.push_back(data.labels[row]);
+    }
+    return RhythmData{Tensor::from_vector(rows, {end - start, width}), answers};
+}
+
+RhythmData shuffle(const RhythmData& data, unsigned seed) {
+    size_t count = data.labels.size();
+    size_t width = data.gaps.shape()[1];
+
+    std::vector<size_t> order(count);
+    for (size_t i = 0; i < count; ++i) {
+        order[i] = i;
+    }
+    std::mt19937 generator(seed);
+    std::shuffle(order.begin(), order.end(), generator);
+
+    std::vector<float> rows(count * width);
+    std::vector<size_t> answers(count);
+    const float* old_rows = data.gaps.data();
+    for (size_t i = 0; i < count; ++i) {
+        size_t from = order[i];
+        for (size_t j = 0; j < width; ++j) {
+            rows[i * width + j] = old_rows[from * width + j];
+        }
+        answers[i] = data.labels[from];
+    }
+    return RhythmData{Tensor::from_vector(rows, {count, width}), answers};
 }
 
 }  // namespace nnf
