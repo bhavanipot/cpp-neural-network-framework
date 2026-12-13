@@ -6,6 +6,7 @@
 //   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ./build/train_ecg
 
 #include <chrono>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -21,13 +22,20 @@
 // two kinds of evidence, added up into 5 scores:
 //  the shape:  beat -> conv 1 (small shapes) -> relu -> pool -> conv 2 (combinations) -> relu -> pool -> linear
 //  the timing: {gap before, gap after} -> linear
+//the seed picks the random starting weights: different seeds give differently trained networks
 struct EcgCNN {
-    nnf::Conv1d conv1{1, 16, 7, 1};       //16 shape detectors, each 7 measurements long (about 0.02 s):
-                                          //{batch, 1, 270} -> {batch, 16, 264}
-    nnf::Conv1d conv2{16, 32, 7, 2};      //32 detectors, each reading all 16 maps:
-                                          //{batch, 16, 132} -> {batch, 32, 126}
-    nnf::Linear output{32 * 63, 5, 3};    //after pooling to 63 long, combine every map into 5 scores
-    nnf::Linear timing{2, 5, 4};          //the 2 timing numbers into 5 scores, e.g. "came early" -> more S
+    nnf::Conv1d conv1;    //16 shape detectors, each 7 measurements long (about 0.02 s):
+                          //{batch, 1, 270} -> {batch, 16, 264}
+    nnf::Conv1d conv2;    //32 detectors, each reading all 16 maps:
+                          //{batch, 16, 132} -> {batch, 32, 126}
+    nnf::Linear output;   //after pooling to 63 long, combine every map into 5 scores
+    nnf::Linear timing;   //the 2 timing numbers into 5 scores, e.g. "came early" -> more S
+
+    EcgCNN(unsigned seed)
+        : conv1(1, 16, 7, seed * 10 + 1),
+          conv2(16, 32, 7, seed * 10 + 2),
+          output(32 * 63, 5, seed * 10 + 3),
+          timing(2, 5, seed * 10 + 4) {}
 
     //shape scores + timing scores is the same as one linear layer on the shape numbers and the
     //timing numbers joined together: w1·a + w2·b + w3·c = (w1·a + w2·b) + (w3·c)
@@ -76,6 +84,25 @@ static const std::vector<std::string> validation_patients = {"119", "201", "220"
 static const std::vector<std::string> ds2 = {"100", "103", "105", "111", "113", "117", "121", "123",
                                              "200", "202", "210", "212", "213", "214", "219", "221",
                                              "222", "228", "231", "232", "233", "234"};
+
+//how much each class's mistakes count in the loss: (N beats ÷ this class's beats) ^ power
+//  power 0: every class counts the same (plain cross-entropy)
+//  power 1: fully balanced: all the S beats together count as much as all the N beats
+//  power 0.5 (the square root): in between
+//Q stays at 1: with only 8 Q beats in training, a big weight would just memorise those 8
+static const float weight_power = 0.5f;
+
+static std::vector<float> class_weights(const std::vector<size_t>& labels, float power) {
+    float counts[5] = {0, 0, 0, 0, 0};
+    for (size_t i = 0; i < labels.size(); ++i) {
+        counts[labels[i]] += 1.0f;
+    }
+    std::vector<float> weights(5, 1.0f);
+    for (size_t c = 1; c < 4; ++c) {   //S, V, F
+        weights[c] = std::pow(counts[0] / counts[c], power);
+    }
+    return weights;
+}
 
 //confusion[true class][guessed class] = how many beats, checked 1,000 at a time
 static std::vector<std::vector<size_t>> confusion(const EcgCNN& net, const nnf::BeatData& data) {
@@ -130,6 +157,74 @@ static void report(const std::vector<std::vector<size_t>>& table) {
     std::cout << std::defaultfloat << std::setprecision(6);
 }
 
+//one line per run: the scores that matter most, to see how much runs differ
+static void summary(const std::vector<std::vector<size_t>>& table) {
+    const char* names = "NSV";
+    std::cout << std::fixed << std::setprecision(1);
+    for (size_t c = 0; c < 3; ++c) {
+        size_t row_total = 0, column_total = 0;
+        for (size_t i = 0; i < 5; ++i) {
+            row_total += table[c][i];
+            column_total += table[i][c];
+        }
+        float caught = row_total > 0 ? 100.0f * static_cast<float>(table[c][c]) / static_cast<float>(row_total) : 0.0f;
+        float right = column_total > 0 ? 100.0f * static_cast<float>(table[c][c]) / static_cast<float>(column_total) : 0.0f;
+        std::cout << "  " << names[c] << " caught " << caught << "% (right " << right << "%)";
+    }
+    std::cout << "\n" << std::defaultfloat << std::setprecision(6);
+}
+
+//add table b onto table a
+static void add_table(std::vector<std::vector<size_t>>& a, const std::vector<std::vector<size_t>>& b) {
+    for (size_t t = 0; t < 5; ++t) {
+        for (size_t g = 0; g < 5; ++g) {
+            a[t][g] += b[t][g];
+        }
+    }
+}
+
+//train one network from the random start `seed`
+//10 epochs, batches of 64, Adam at 0.001 for the first 5, then halved after every epoch:
+//big steps to learn, then smaller and smaller steps to settle down instead of hopping around
+//(halving from the very first epoch stopped it learning too early: the loss was still falling
+//and validation got worse. 10 epochs with late halving was a little better for V than 5 at a
+//constant rate, averaged over 3 runs)
+static EcgCNN train_network(const nnf::BeatData& train, const std::vector<float>& weights, unsigned seed) {
+    EcgCNN net(seed);
+    float learning_rate = 0.001f;
+    nnf::Adam opt(net.parameters(), learning_rate);
+    size_t batch_size = 64;
+
+    for (int epoch = 1; epoch <= 10; ++epoch) {
+        std::chrono::steady_clock::time_point epoch_start = std::chrono::steady_clock::now();
+        nnf::BeatData shuffled = nnf::shuffle(train, seed * 100 + epoch);
+
+        float loss_total = 0.0f;
+        size_t batches = 0;
+        for (size_t start = 0; start < train.labels.size(); start += batch_size) {
+            nnf::BeatData b = nnf::batch(shuffled, start, batch_size);
+
+            opt.zero_grad();
+            nnf::Tensor loss = nnf::cross_entropy(net.forward(b.windows, b.rr), b.labels, weights);
+            loss.backward();
+            opt.step();
+
+            loss_total += loss.sum();
+            batches += 1;
+        }
+
+        std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - epoch_start;
+        std::cout << "  epoch " << epoch << ": average loss " << loss_total / static_cast<float>(batches)
+                  << " (" << seconds.count() << " seconds, learning rate " << learning_rate << ")\n";
+
+        if (epoch >= 5) {
+            learning_rate = learning_rate * 0.5f;
+            opt.set_learning_rate(learning_rate);
+        }
+    }
+    return net;
+}
+
 int main(int argc, char** argv) {
     //the test patients (DS2) are only scored when asked: ./build/train_ecg final
     //while choosing what to change, look at validation only, so DS2 stays an honest exam
@@ -141,51 +236,48 @@ int main(int argc, char** argv) {
         std::cout << "training beats: " << train.labels.size() << " (18 patients), validation beats: "
                   << validation.labels.size() << " (4 patients)\n";
 
-        //5 epochs, Adam at 0.001, batches of 64, plain cross-entropy (every beat counts the same)
-        EcgCNN net;
-        nnf::Adam opt(net.parameters(), 0.001f);
-        size_t batch_size = 64;
+        //a weighted loss: mistakes on rare beats cost more
+        std::vector<float> weights = class_weights(train.labels, weight_power);
+        std::cout << "class weights: N " << weights[0] << ", S " << weights[1] << ", V " << weights[2]
+                  << ", F " << weights[3] << ", Q " << weights[4] << "\n";
 
-        for (int epoch = 1; epoch <= 5; ++epoch) {
-            std::chrono::steady_clock::time_point epoch_start = std::chrono::steady_clock::now();
-            nnf::BeatData shuffled = nnf::shuffle(train, epoch);
+        //one run can be lucky or unlucky (S caught went from 33% to 65% just by changing the
+        //random start), so we train 3 networks from different random starts and add their
+        //tables together: the scores are then an average over the 3 runs
+        size_t runs = 3;
+        std::vector<std::vector<size_t>> validation_total(5, std::vector<size_t>(5, 0));
+        std::vector<std::vector<size_t>> test_total(5, std::vector<size_t>(5, 0));
+        //the test patients, loaded only for the exam (otherwise an empty table)
+        nnf::BeatData test = final_exam ? nnf::load_patients("data/mitdb", ds2) : nnf::batch(validation, 0, 0);
 
-            float loss_total = 0.0f;
-            size_t batches = 0;
-            for (size_t start = 0; start < train.labels.size(); start += batch_size) {
-                nnf::BeatData b = nnf::batch(shuffled, start, batch_size);
+        for (size_t run = 1; run <= runs; ++run) {
+            std::cout << "\nrun " << run << ":\n";
+            EcgCNN net = train_network(train, weights, static_cast<unsigned>(run));
 
-                opt.zero_grad();
-                nnf::Tensor loss = nnf::cross_entropy(net.forward(b.windows, b.rr), b.labels);
-                loss.backward();
-                opt.step();
+            //validation: 4 people it never trained on. this is the score to compare choices with
+            std::vector<std::vector<size_t>> table = confusion(net, validation);
+            std::cout << "  validation:";
+            summary(table);
+            add_table(validation_total, table);
 
-                loss_total += loss.sum();
-                batches += 1;
+            //the exam: 22 people it has never seen, only when asked, after the choices are made
+            if (final_exam) {
+                std::vector<std::vector<size_t>> test_table = confusion(net, test);
+                std::cout << "  test:      ";
+                summary(test_table);
+                add_table(test_total, test_table);
             }
 
-            std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - epoch_start;
-            std::cout << "epoch " << epoch << ": average loss " << loss_total / static_cast<float>(batches)
-                      << " (" << seconds.count() << " seconds)\n";
+            nnf::save_parameters(net.parameters(), "data/ecg_weights_" + std::to_string(run) + ".txt");
         }
 
-        //the training patients: how well it learned the people it saw
-        std::cout << "\non the training patients:\n";
-        report(confusion(net, train));
+        std::cout << "\non the validation patients, all " << runs << " runs added together:\n";
+        report(validation_total);
 
-        //validation: 4 people it never trained on. this is the score to compare choices with
-        std::cout << "\non the validation patients:\n";
-        report(confusion(net, validation));
-
-        //the exam: 22 people it has never seen, only when asked, after the choices are made
         if (final_exam) {
-            nnf::BeatData test = nnf::load_patients("data/mitdb", ds2);
-            std::cout << "\non new patients (DS2, " << test.labels.size() << " beats):\n";
-            report(confusion(net, test));
+            std::cout << "\non new patients (DS2, " << test.labels.size() << " beats), all " << runs << " runs added together:\n";
+            report(test_total);
         }
-
-        nnf::save_parameters(net.parameters(), "data/ecg_weights.txt");
-        std::cout << "saved the weights to data/ecg_weights.txt\n";
     } catch (const std::runtime_error& e) {
         std::cout << e.what() << " (run scripts/download_mitdb.sh first)\n";
     }

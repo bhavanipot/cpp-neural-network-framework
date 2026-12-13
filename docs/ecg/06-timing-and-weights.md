@@ -7,14 +7,16 @@ of F beats. This step tries three fixes, one at a time, so we can see what each 
 
 - **A** - a validation set, and a second score per class
 - **B** - the timing between beats
-- **C** - a weighted loss, so rare beats count more (coming next)
+- **C** - a weighted loss, so rare beats count more
+- **D** - luck: why one run isn't enough, and averaging 3
 
 ## The files
 
 - `examples/train_ecg.cpp` - the validation split, the new score, DS2 kept locked away, and
   the timing layer
 - `include/nnf/ecg.h`, `src/ecg.cpp` - `beat_timing`, and `rr` in `BeatData`
-- `tests/test_ecg.cpp` - timing tests
+- `include/nnf/losses.h`, `src/losses.cpp` - `cross_entropy` with class weights
+- `tests/test_ecg.cpp`, `tests/test_losses.cpp` - timing tests and weighted loss tests
 - a timing line in the ecg section of `examples/demo.cpp`
 
 ## How it works
@@ -105,10 +107,31 @@ So we feed it `(ratio - 1) × 10` instead: on time is 0, early is -4, a long pau
 It's the same information in bigger units, like centimetres instead of kilometres. Now a
 weight of about 1 is enough.
 
+### C: a weighted loss
+
+About 91% of the training beats are N. With plain cross-entropy every mistake costs the same,
+so calling a borderline beat N is almost always the cheap choice. A weighted loss makes a
+mistake on a rare beat cost more.
+
+`cross_entropy` already builds a one_hot table (a 1 at each right answer) and multiplies it by
+the log probabilities. The weighted version puts the class's weight there instead of 1, and
+divides by the total weight instead of the number of beats:
+
+    answers {0, 1}, weights {1, 3}:  (1 × 0.417 + 3 × 0.220) ÷ (1 + 3) = 0.269
+
+With all weights 1 it's exactly the plain cross-entropy.
+
+The weights come from how rare each class is in training: (N beats ÷ this class's beats) ^ power.
+
+    power 0.5 (square root):  N 1, S 7.7, V 3.8, F 9.9
+    power 1 (fully balanced): N 1, S 59.6, V 14.5, F 97.2
+
+Q stays at 1: there are only 8 Q beats in training, so a big weight would just memorise them.
+
 ## How to run it
 
     cmake --build build
-    ./build/train_ecg             # training and validation scores
+    ./build/train_ecg             # 3 training runs and their validation scores (about 2.5 minutes)
     ./build/train_ecg final       # also the test patients, only once, at the end
 
 ## Results
@@ -157,5 +180,84 @@ it's an S beat" from "early because the whole rhythm is irregular".
 
 And in 223, S beats are only a little early (0.81 on average), so timing barely flags them.
 
-So timing is a real clue, but it brings a new kind of mistake. Part C (the weighted loss)
-changes how much each mistake costs, so it's next.
+So timing is a real clue, but it brings a new kind of mistake.
+
+Then the weighted loss, with the square root weights:
+
+                   guessed:      N       S       V       F       Q    caught
+      true N                   6560     588      10      16       0    91.4%
+      true S                    100     192       2       1       0    65.1%
+      true V                     32       0    1080       3       0    96.9%
+      true F                      6       0      10       0       0    0.0%
+      right when called         97.9%   24.6%   98.0%    0.0%
+      overall accuracy 91.07%
+
+All the runs side by side, on the validation patients (each one a single training run; see
+part D for why that turned out to matter):
+
+| run | S caught | S right when called | V caught | V right when called | N caught |
+|---|---|---|---|---|---|
+| baseline | 10.5% | 83.8% | 91.5% | 98.4% | 99.9% |
+| + timing | 10.2% | 68.2% | 96.6% | 97.4% | 99.7% |
+| + timing, scaled | 39.3% | 24.4% | 92.2% | 98.8% | 94.9% |
+| + weights (square root) | 65.1% | 24.6% | 96.9% | 98.0% | 91.4% |
+| + weights (fully balanced) | 74.2% | 24.3% | 92.9% | 98.6% | 89.8% |
+
+We picked the square root weights: fully balanced catches a few more S beats, but it's worse
+for V and N, and no better at being right when it says S.
+
+Patient by patient, with the square root weights:
+
+    220:  73 of 94 S caught, 16 normal beats called S
+    223:  22 of 73 S caught, 1 normal beat called S
+    201:  97 of 128 S caught, 571 normal beats called S   (the AFib patient)
+
+Without 201, it catches 95 of 167 S beats (57%), and is right 85% of the time it says S. With
+201, 571 of the 588 wrong S calls come from AFib. That's the main problem left.
+
+F is still 0 of 16, but with only 16 F beats in the validation patients, we can't really
+judge it here.
+
+### D: one run isn't enough
+
+To fix the AFib false alarms, we tried a third timing number: how irregular the last 10 gaps
+were. In one run it made things worse. But patient 220 has a steady rhythm, so the new number
+should hardly matter there, and still its false alarms went from 16 to 114. That looked like
+luck, so we trained each version 3 times, from 3 different random starts:
+
+    without irregularity:  S caught 34.6%, 32.9%, 43.7%
+    with irregularity:     S caught 28.8%, 33.6%, 50.8%
+
+The same code, with only a different random start, catches anywhere from 33% to 44% of S
+beats. Our 65% from part C was a lucky run. The swings between runs were bigger than the
+differences we were trying to measure.
+
+So `train_ecg` now trains 3 networks from different random starts, and adds their 3
+confusion tables together. The scores are then an average over the 3 runs, and every choice
+from here is judged that way.
+
+Judged fairly (3 runs each):
+
+- **Irregularity hurt.** Normal beats right went from 93.3% to 85.4% (1,739 normal beats
+  called F, against 259 without it), and S didn't improve (37.7% vs 35.8%). We took it out.
+- **Halving the learning rate from the first epoch hurt.** The steps shrank too fast, the
+  loss was still falling at the end, and V caught dropped to 63%.
+- **10 epochs, halving from epoch 5, helped a little.** It learns at full speed first, then
+  settles. V caught went from 79.3% to 81.2%, the rest stayed the same. We kept it.
+
+The spread between runs is still large. That's mostly because the validation S beats come
+from only 3 patients, not something a learning rate can fix.
+
+Where we are now, on the validation patients, all 3 runs added together:
+
+                   guessed:      N       S       V       F       Q    caught
+      true N                  19753    1269     105     395       0    91.8%
+      true S                    339     336     200      10       0    38.0%
+      true V                    560       7    2764      14       0    82.6%
+      true F                     42       0       5       1       0    2.1%
+      right when called         95.5%   20.8%   89.9%    0.2%
+      overall accuracy 88.58%
+
+Compared with the start of this step (10.5% of S caught), timing and weights really do help
+S, just less than one lucky run said: about 38%, not 65%. And the false S alarms in AFib are
+still the main problem. The next step tries a proper AFib detector for that.

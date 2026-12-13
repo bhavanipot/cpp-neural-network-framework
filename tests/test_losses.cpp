@@ -62,6 +62,33 @@ static void test_cross_entropy_blame() {
     }
 }
 
+static void test_weighted_cross_entropy() {
+    Tensor logits = Tensor::from_vector({2, 1, 0.1f, 0.5f, 2.5f, 0.3f}, {2, 3});
+
+    //all weights 1: exactly the plain cross_entropy, 0.3185
+    check_number("weighted cross_entropy with weights 1", nnf::cross_entropy(logits, {0, 1}, {1, 1, 1}).sum(),
+                 nnf::cross_entropy(logits, {0, 1}).sum());
+
+    //class 1 counts 3 times: (1 × 0.4170 + 3 × 0.2200) ÷ (1 + 3) = 0.2693
+    check_number("weighted cross_entropy value", nnf::cross_entropy(logits, {0, 1}, {1, 3, 1}).sum(), 0.26929f, 0.0001f);
+
+    //the blame: (probabilities − one_hot) × the row's weight ÷ the total weight
+    logits.set_requires_grad(true);
+    nnf::cross_entropy(logits, {0, 1}, {1, 3, 1}).backward();
+    Tensor diff = nnf::softmax(logits) - nnf::one_hot({0, 1}, 3);
+    for (size_t i = 0; i < 6; ++i) {
+        float row_weight = i < 3 ? 1.0f : 3.0f;
+        check_number("weighted cross_entropy blame " + std::to_string(i), logits.grad().data()[i],
+                     diff.data()[i] * row_weight / 4.0f);
+    }
+
+    //one weight per class
+    try {
+        nnf::cross_entropy(logits, {0, 1}, {1, 3});
+        fail("weighted cross_entropy with 2 weights for 3 classes should throw");
+    } catch (const std::invalid_argument&) {}
+}
+
 static void test_learns_three_classes() {
     //3 points, each from a different class
     Tensor points = Tensor::from_vector({1, 0, 0, 1, -1, -1}, {3, 2});
@@ -89,6 +116,7 @@ int main() {
     test_one_hot_and_argmax();
     test_cross_entropy_value();
     test_cross_entropy_blame();
+    test_weighted_cross_entropy();
     test_learns_three_classes();
     return report();
 }
