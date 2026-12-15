@@ -133,3 +133,55 @@ right now" and far fewer false S alarms, but it doesn't make S beats easier to f
 need the beat network itself to see more, like a longer window with the P wave.
 
 `train_ecg` prints both versions, and the exam will report both.
+
+## The final exam
+
+With every choice made on the validation patients, we ran the exam once, on the 22 DS2
+patients the networks had never seen:
+
+    ./build/train_afib final
+    ./build/train_ecg final
+
+The AFib detector (3 runs added together):
+
+                         guessed: not AFib    AFib
+      true not AFib                100742   23047
+      true AFib                      4427   18940
+      AFib beats caught: 81.1%, right when it says AFib: 45.1%, not-AFib beats right: 81.4%
+
+The beat network (3 runs added together, 49,692 beats):
+
+| | N right | S caught | S right when called | V caught | V right when called | overall |
+|---|---|---|---|---|---|---|
+| without the AFib rule | 89.7% | 45.8% | 31.0% | 88.4% | 68.2% | 87.40% |
+| with the AFib rule | 93.0% | 6.0% | 20.6% | 88.4% | 68.2% | 88.83% |
+
+Compared with the step 5 exam (one run, no timing, no weights): S caught went from 1.0% to
+45.8%, and V caught from 75.6% to 88.4%. Overall accuracy went down (92.47% to 87.40%),
+because the network now calls more normal beats S or V. That's the price of catching the rare
+beats, and why overall accuracy alone isn't the score to watch.
+
+### Why the AFib rule failed on the exam
+
+On validation the rule was a fair trade. On the exam it threw away almost every S beat. We
+looked at where (only to explain it, nothing was changed afterwards):
+
+- 1,382 of the exam's 1,837 S beats come from one patient, 232
+- 232 doesn't have AFib, but very long pauses between beats and runs of S beats, so the rhythm
+  is very irregular
+- the AFib detector called 1,310 of 232's S beats AFib, and the rule turned them into N
+
+The same patient explains why the runs differ so much on the exam (S caught 14%, 37% and 87%
+without the rule): when 3/4 of the S beats come from one person, whether a run gets that one
+person right decides the score.
+
+### What we learned
+
+- Timing and the weighted loss really do help: S and V both improved a lot on new patients.
+- The AFib detector is useful on its own (81% of AFib caught on new patients), but the AFib
+  rule isn't safe: an irregular rhythm that isn't AFib can wipe out the S beats. A rule that
+  looked good on 4 validation patients didn't hold up on 22 new ones.
+- With so few patients holding most of the S beats, a single score can swing a lot. Any S
+  number here should be read as "roughly", not exactly.
+
+The exam is done, so these numbers are final: we don't change the networks to improve them.
