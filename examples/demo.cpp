@@ -475,6 +475,17 @@ int main() {
                   << timed.rr.data()[an_n * 2 + 1] << "   S beat " << timed.rr.data()[an_s * 2] << ", "
                   << timed.rr.data()[an_s * 2 + 1] << "\n";   // N about 1, 1; S early, then a long pause
 
+        // live timing, for the monitor: the usual gap is the average of the last 30 gaps, not of the
+        // whole recording (which a live monitor can't know yet). nearly the same numbers
+        std::vector<nnf::Label> labels_220 = nnf::load_labels("data/mitdb/220");
+        std::vector<float> whole_220 = nnf::beat_timing(labels_220);
+        std::vector<float> live_220 = nnf::live_timing(labels_220, 30);
+        size_t first_a = 0;
+        while (labels_220[first_a].symbol != 'A') first_a++;
+        std::cout << "patient 220's first S beat, whole-recording timing: " << whole_220[first_a * 2] << ", "
+                  << whole_220[first_a * 2 + 1] << "   live timing: " << live_220[first_a * 2] << ", "
+                  << live_220[first_a * 2 + 1] << "\n";
+
         // AFib: the last 30 gaps, ÷ their average. steady in 220, all over the place in 201's AFib
         nnf::BeatData afib_patient = nnf::load_beats("data/mitdb/201");
         std::cout << "last 8 gaps before a beat, patient 220 (steady):";

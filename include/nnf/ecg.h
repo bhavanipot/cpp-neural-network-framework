@@ -50,6 +50,13 @@ struct BeatData {
 //version would use an average of recent beats and wait for the next one)
 std::vector<float> beat_timing(const std::vector<Label>& labels);
 
+//beat_timing for a live monitor, which can't see the future: the same 2 numbers per label,
+//{gap before ÷ usual gap, gap after ÷ usual gap}, but the usual gap is the average of the last
+//`count` gaps up to the beat (like recent_gaps), not of the whole recording.
+//only the past is used, plus the one next beat for the gap after
+//the first beat has no gaps to average yet: it gets {1, 1}, and so do marks that aren't beats
+std::vector<float> live_timing(const std::vector<Label>& labels, size_t count = 30);
+
 //the standard AAMI group for one of PhysioNet's beat letters:
 //  0 N: N L R e j   (normal, and beats that act normal)
 //  1 S: A a J S     (early beats from the upper heart)

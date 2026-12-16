@@ -235,6 +235,39 @@ std::vector<float> beat_timing(const std::vector<Label>& labels) {
     return timing;
 }
 
+// the live version: the usual gap is the average of the last `count` gaps, so only the past is used
+std::vector<float> live_timing(const std::vector<Label>& labels, size_t count) {
+    std::vector<float> timing(labels.size() * 2, 1.0f);  //start everything at 1 (on time)
+
+    //which labels are beats (marks like '+' aren't)
+    std::vector<size_t> beats;
+    for (size_t b = 0; b < labels.size(); ++b) {
+        if (aami_class(labels[b].symbol) >= 0)
+            beats.push_back(b);
+    }
+
+    //beat 0 has no gap before it, so no usual gap yet: it stays {1, 1}
+    for (size_t i = 1; i < beats.size(); ++i) {
+        //the usual gap: the average of the gaps that end at beat i, i - 1, ... (up to count)
+        size_t available = i < count ? i : count;
+        float total = 0.0f;
+        for (size_t k = 0; k < available; ++k) {
+            size_t j = i - k;  //the gap from beat j - 1 to beat j
+            total += static_cast<float>(labels[beats[j]].sample - labels[beats[j - 1]].sample);
+        }
+        float usual = total / static_cast<float>(available);
+
+        float here = static_cast<float>(labels[beats[i]].sample);
+        float previous = static_cast<float>(labels[beats[i - 1]].sample);
+        timing[beats[i] * 2] = (here - previous) / usual;      //gap before
+        if (i + 1 < beats.size()) {
+            float next = static_cast<float>(labels[beats[i + 1]].sample);
+            timing[beats[i] * 2 + 1] = (next - here) / usual;  //gap after
+        }
+    }
+    return timing;
+}
+
 // cut out every beat: the label's position says where to copy from
 //(recent_gaps is written further down, in the AFib part; it's declared in ecg.h, so it can be used here)
 BeatData load_beats(const std::string& path, size_t before, size_t after) {

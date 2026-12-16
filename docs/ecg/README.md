@@ -60,4 +60,4 @@ Each step has its own page, written as we build it.
 5. [Splitting by patient](05-splitting-by-patient.md) - train on some people, test on people the model has never seen
 6. [Validation, timing and weights](06-timing-and-weights.md) - so the rare beats count
 7. [An AFib detector](07-afib-detector.md) - a small network that spots atrial fibrillation from the last 30 gaps
-8. Real-time demo - play a recording at its true speed and label beats as they come in
+8. [A real-time monitor](08-real-time-demo.md) - play a recording at its true speed and label beats as they come in

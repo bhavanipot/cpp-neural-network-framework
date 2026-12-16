@@ -242,6 +242,40 @@ static void test_beat_timing() {
     check_number("timing with one beat", one[2] + one[3], 2.0f);
 }
 
+static void test_live_timing() {
+    //the same beats as test_beat_timing: 0, 800, 1600, 2100 (A), 3200, 4000, and a '+' at 1000
+    //gaps: 800, 800, 500, 1100, 800. the usual gap is now the average of the last 3 gaps:
+    //  beat at 800:   only 1 gap so far (800)        -> usual 800
+    //  beat at 1600:  800, 800                        -> usual 800
+    //  beat at 2100:  800, 800, 500                   -> usual 700
+    //  beat at 3200:  800, 500, 1100                  -> usual 800
+    //  beat at 4000:  500, 1100, 800                  -> usual 800
+    std::vector<nnf::Label> labels = {{0, 'N'}, {800, 'N'}, {1000, '+'}, {1600, 'N'},
+                                      {2100, 'A'}, {3200, 'N'}, {4000, 'N'}};
+    std::vector<float> timing = nnf::live_timing(labels, 3);
+    check_number("live timing has 2 numbers per label", timing.size(), 14.0f);
+
+    float expected[] = {1, 1,                     //first beat: no gaps yet
+                        1, 1,                     //800 ÷ 800, 800 ÷ 800
+                        1, 1,                     //the '+': not a beat
+                        1, 0.625f,                //800 ÷ 800, 500 ÷ 800
+                        500.0f / 700, 1100.0f / 700,  //the A beat: its own short gap pulls the usual down to 700
+                        1.375f, 1,                //1100 ÷ 800, 800 ÷ 800
+                        1, 1};                    //800 ÷ 800, nothing after
+    for (size_t i = 0; i < 14; ++i) {
+        check_number("live timing " + std::to_string(i), timing[i], expected[i]);
+    }
+
+    //the future doesn't change the past: adding a very late beat at the end leaves every
+    //earlier beat's numbers alone, except the last one's gap after
+    labels.push_back({9000, 'N'});
+    std::vector<float> longer = nnf::live_timing(labels, 3);
+    for (size_t i = 0; i < 13; ++i) {
+        check_number("live timing ignores the future " + std::to_string(i), longer[i], expected[i]);
+    }
+    check_number("the last beat now has a gap after", longer[13], 5000.0f / 800);
+}
+
 static void test_beat_batch_and_shuffle() {
     //3 beats, 2 numbers each: row i is {i, i + 0.5}, timing {i × 10, i × 10 + 1},
     //recent gaps {i × 100} (just 1 per beat here), with class i
@@ -364,6 +398,7 @@ int main() {
     test_load_beats();
     test_load_patients();
     test_beat_timing();
+    test_live_timing();
     test_beat_batch_and_shuffle();
     test_label_notes();
     test_afib_flags();
