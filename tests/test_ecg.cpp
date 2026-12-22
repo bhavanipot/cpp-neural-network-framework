@@ -1,6 +1,7 @@
 // Tests for reading ECG recordings (MIT-BIH, PhysioNet's WFDB format).
 // Run with: cmake --build build && ctest --test-dir build --output-on-failure
 
+#include <cmath>      //std::sin, for made-up signals
 #include <cstdio>     //std::remove
 #include <fstream>
 #include <stdexcept>
@@ -276,6 +277,99 @@ static void test_live_timing() {
     check_number("the last beat now has a gap after", longer[13], 5000.0f / 800);
 }
 
+//a sharp spike, like an R peak: up 0.1 per sample for 10 samples, then back down
+//(height -1 makes it point down, like some V beats)
+static void add_spike(std::vector<float>& signal, size_t at, float height) {
+    for (size_t k = 0; k <= 10; ++k) {
+        float value = height * (1.0f - static_cast<float>(k) / 10.0f);
+        signal[at - k] += value;
+        if (k > 0)
+            signal[at + k] += value;
+    }
+}
+
+//a slow rounded bump, like a T wave: half a sine wave, `length` samples long
+static void add_bump(std::vector<float>& signal, size_t start, size_t length, float height) {
+    for (size_t k = 0; k < length; ++k) {
+        signal[start + k] += height * std::sin(3.14159265f * static_cast<float>(k) / static_cast<float>(length));
+    }
+}
+
+static void test_find_beats() {
+    //10 seconds at 360 a second, a spike every 300 samples: 200, 500, ..., 3500 (12 beats)
+    std::vector<size_t> spikes;
+    for (size_t at = 200; at <= 3500; at += 300) {
+        spikes.push_back(at);
+    }
+
+    //1. clean spikes: found, each exactly at its top
+    std::vector<float> clean(3600, 0.0f);
+    for (size_t i = 0; i < spikes.size(); ++i) {
+        add_spike(clean, spikes[i], 1.0f);
+    }
+    std::vector<size_t> found = nnf::find_beats(clean, 360);
+    check_number("finds every spike", found.size(), 12.0f);
+    for (size_t i = 0; i < found.size() && i < spikes.size(); ++i) {
+        check_number("spike " + std::to_string(i) + " found at its top", found[i], spikes[i]);
+    }
+
+    //2. the same with breathing drift, T waves 0.3 s after each spike (0.3 mV, slow), and one
+    //spike pointing down: still the same 12 beats, at the same places
+    std::vector<float> messy(3600, 0.0f);
+    for (size_t n = 0; n < messy.size(); ++n) {
+        messy[n] = 0.5f * std::sin(2.0f * 3.14159265f * static_cast<float>(n) / 720.0f);  //a 2 s wave
+    }
+    for (size_t i = 0; i < spikes.size(); ++i) {
+        add_spike(messy, spikes[i], i == 5 ? -1.0f : 1.0f);
+        add_bump(messy, spikes[i] + 70, 80, 0.3f);
+    }
+    found = nnf::find_beats(messy, 360);
+    check_number("drift and T waves: still 12 beats", found.size(), 12.0f);
+    for (size_t i = 0; i < found.size() && i < spikes.size(); ++i) {
+        check_number("messy spike " + std::to_string(i) + " found at its top", found[i], spikes[i]);
+    }
+
+    //3. a second spike 0.1 s (36 samples) after one: a heart can't beat that fast, so one beat
+    std::vector<float> doubled = clean;
+    add_spike(doubled, 1136, 1.0f);
+    check_number("two spikes 0.1 s apart count once", nnf::find_beats(doubled, 360).size(), 12.0f);
+
+    //4. one small beat (0.45 high) among big ones: its hump is only about 1/5 of the others, under
+    //the threshold, so it's skipped at first. then no beat comes for much longer than usual, and
+    //search-back goes back for it
+    std::vector<float> small_one(3600, 0.0f);
+    for (size_t i = 0; i < spikes.size(); ++i) {
+        add_spike(small_one, spikes[i], i == 7 ? 0.45f : 1.0f);
+    }
+    found = nnf::find_beats(small_one, 360);
+    check_number("a small beat: still 12 beats", found.size(), 12.0f);
+    check_number("the small beat found at its top", found.size() == 12 ? found[7] : 0, spikes[7]);
+
+    //5. a flat line: no beats. and too short to look at: no beats
+    check_number("flat line: no beats", nnf::find_beats(std::vector<float>(3600, 0.0f), 360).size(), 0.0f);
+    check_number("too short: no beats", nnf::find_beats(std::vector<float>(100, 0.0f), 360).size(), 0.0f);
+}
+
+static void test_match_beats() {
+    //doctors' beats at 102, 500, 940 (and a '+' at 600, not a beat); ours at 100, 400, 950
+    //tolerance 54: 100 matches 102, 950 matches 940; 400 is 100 away from 500, so it's extra,
+    //and 500 is missed
+    std::vector<nnf::Label> labels = {{102, 'N'}, {500, 'N'}, {600, '+'}, {940, 'V'}};
+    nnf::BeatMatch m = nnf::match_beats({100, 400, 950}, labels, 54);
+    check_number("matched", m.matched, 2.0f);
+    check_number("missed", m.missed, 1.0f);
+    check_number("extra", m.extra, 1.0f);
+
+    //each beat matches only once: two of ours near one doctor's beat -> 1 matched, 1 extra
+    nnf::BeatMatch twice = nnf::match_beats({95, 110}, {{102, 'N'}}, 54);
+    check_number("two near one: matched", twice.matched, 1.0f);
+    check_number("two near one: extra", twice.extra, 1.0f);
+
+    //nothing found: everything missed
+    nnf::BeatMatch none = nnf::match_beats({}, labels, 54);
+    check_number("nothing found: missed", none.missed, 3.0f);
+}
+
 static void test_beat_batch_and_shuffle() {
     //3 beats, 2 numbers each: row i is {i, i + 0.5}, timing {i × 10, i × 10 + 1},
     //recent gaps {i × 100} (just 1 per beat here), with class i
@@ -399,6 +493,8 @@ int main() {
     test_load_patients();
     test_beat_timing();
     test_live_timing();
+    test_find_beats();
+    test_match_beats();
     test_beat_batch_and_shuffle();
     test_label_notes();
     test_afib_flags();

@@ -121,4 +121,30 @@ RhythmData load_rhythms(const std::string& folder, const std::vector<std::string
 RhythmData batch(const RhythmData& data, size_t start, size_t count);
 RhythmData shuffle(const RhythmData& data, unsigned seed);
 
+// ---- finding the beats ourselves, from the raw signal ----
+
+//where the beats are (the sample of each R peak), found from the signal alone, no labels.
+//the classic recipe (Pan & Tompkins 1985), simplified:
+//  1. slope: how steep the signal is (the change over 4 samples). spikes are steep, drift isn't
+//  2. square it: always positive, and big slopes become much bigger than small ones
+//  3. average it over 0.15 s: one smooth hump per beat
+//  4. a hump is a beat if it's above a threshold that adapts to the recent beats and noise,
+//     and at least 0.2 s after the last beat
+//  then the R peak: the point furthest from the middle in the 0.15 s before the hump's top
+//the first 2 s are used to set the starting levels. otherwise it only looks back, by up to 0.3 s,
+//so it works live: each beat is known about 0.3 s after its peak
+std::vector<size_t> find_beats(const std::vector<float>& signal, size_t rate);
+
+// how well found beats match the doctors' beats
+struct BeatMatch {
+    size_t matched;   //doctors' beats we found (within the tolerance)
+    size_t missed;    //doctors' beats we didn't find
+    size_t extra;     //beats we found where the doctors have none
+};
+
+//the standard score for beat finders (ANSI/AAMI EC57): a found beat matches a doctor's beat if
+//it's within `tolerance` samples of it (54 = 0.15 s at 360 a second). each beat matches at most once
+//marks that aren't beats (like '+') are ignored
+BeatMatch match_beats(const std::vector<size_t>& found, const std::vector<Label>& labels, size_t tolerance);
+
 }  // namespace nnf

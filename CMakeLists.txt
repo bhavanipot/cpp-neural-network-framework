@@ -42,6 +42,9 @@ target_link_libraries(train_afib PRIVATE nnf)
 add_executable(monitor_ecg examples/monitor_ecg.cpp)
 target_link_libraries(monitor_ecg PRIVATE nnf)
 
+add_executable(detect_beats examples/detect_beats.cpp)
+target_link_libraries(detect_beats PRIVATE nnf)
+
 # tests: run with ctest --test-dir build
 enable_testing()
 add_executable(test_tensor tests/test_tensor.cpp)

@@ -61,3 +61,4 @@ Each step has its own page, written as we build it.
 6. [Validation, timing and weights](06-timing-and-weights.md) - so the rare beats count
 7. [An AFib detector](07-afib-detector.md) - a small network that spots atrial fibrillation from the last 30 gaps
 8. [A real-time monitor](08-real-time-demo.md) - play a recording at its true speed and label beats as they come in
+9. [Finding the beats ourselves](09-finding-beats.md) - so the monitor runs on the raw signal alone

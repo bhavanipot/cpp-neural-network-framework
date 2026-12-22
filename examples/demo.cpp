@@ -486,6 +486,20 @@ int main() {
                   << whole_220[first_a * 2 + 1] << "   live timing: " << live_220[first_a * 2] << ", "
                   << live_220[first_a * 2 + 1] << "\n";
 
+        // finding the beats ourselves (find_beats): record 100's first 10 seconds, ours vs the doctors'
+        std::vector<size_t> our_beats = nnf::find_beats(heart.leads[0], heart.rate);
+        std::vector<nnf::Label> labels_100 = nnf::load_labels("data/mitdb/100");
+        std::cout << "record 100, first 10 s, beats we found:     ";
+        for (size_t i = 0; i < our_beats.size() && our_beats[i] < 3600; ++i) {
+            std::cout << " " << our_beats[i];
+        }
+        std::cout << "\nrecord 100, first 10 s, the doctors' beats: ";
+        for (size_t i = 0; i < labels_100.size() && labels_100[i].sample < 3600; ++i) {
+            if (nnf::aami_class(labels_100[i].symbol) >= 0)
+                std::cout << " " << labels_100[i].sample;
+        }
+        std::cout << "\n";
+
         // AFib: the last 30 gaps, ÷ their average. steady in 220, all over the place in 201's AFib
         nnf::BeatData afib_patient = nnf::load_beats("data/mitdb/201");
         std::cout << "last 8 gaps before a beat, patient 220 (steady):";

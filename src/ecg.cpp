@@ -1,4 +1,5 @@
 #include <algorithm>   //std::min, std::shuffle
+#include <cmath>       //std::fabs
 #include <cstdint>     //uint16_t, for the checksum
 #include <fstream>     //std::ifstream
 #include <iterator>    //std::istreambuf_iterator, to read a whole file
@@ -566,6 +567,149 @@ RhythmData shuffle(const RhythmData& data, unsigned seed) {
         answers[i] = data.labels[from];
     }
     return RhythmData{Tensor::from_vector(rows, {count, width}), answers};
+}
+
+// ---- finding the beats ourselves (see ecg.h for the recipe) ----
+
+// a beat's R peak: in the `width` samples up to its hump's top, the point furthest from that
+//stretch's average, up or down (some V beats point down)
+static size_t r_peak(const std::vector<float>& signal, size_t top, size_t width) {
+    float average = 0.0f;
+    for (size_t n = top - width; n <= top; ++n) {
+        average += signal[n];
+    }
+    average = average / static_cast<float>(width + 1);
+    size_t peak = top - width;
+    for (size_t n = top - width; n <= top; ++n) {
+        if (std::fabs(signal[n] - average) > std::fabs(signal[peak] - average))
+            peak = n;
+    }
+    return peak;
+}
+
+std::vector<size_t> find_beats(const std::vector<float>& signal, size_t rate) {
+    std::vector<size_t> found;
+    size_t width = rate * 15 / 100;       //0.15 s (54 samples at 360 a second): the smoothing, and the look-back for the peak
+    size_t refractory = rate * 2 / 10;    //0.2 s: a heart can't beat again this soon
+    size_t t_wave = rate * 36 / 100;      //0.36 s: a smaller hump this soon after a beat may be its T wave
+    size_t learning = rate * 2;           //the first 2 s set the starting levels
+    if (signal.size() < learning + 2 * width)
+        return found;  //too short to say anything
+
+    //steps 1, 2, 3: slope, squared, averaged over the last `width` samples
+    //(a running total: add the newest squared slope, take away the one that drops out)
+    std::vector<float> squared(signal.size(), 0.0f);
+    std::vector<float> energy(signal.size(), 0.0f);
+    double total = 0.0;
+    for (size_t n = 4; n < signal.size(); ++n) {
+        float slope = signal[n] - signal[n - 4];
+        squared[n] = slope * slope;
+        total += squared[n];
+        if (n >= width)
+            total -= squared[n - width];
+        energy[n] = static_cast<float>(total / static_cast<double>(width));
+    }
+
+    //the starting levels, from the first 2 s: beats about half the biggest hump, noise about the average
+    float beat_level = 0.0f, noise_level = 0.0f;
+    for (size_t n = 0; n < learning; ++n) {
+        if (energy[n] > beat_level)
+            beat_level = energy[n];
+        noise_level += energy[n];
+    }
+    beat_level = beat_level * 0.5f;
+    noise_level = noise_level / static_cast<float>(learning);
+
+    size_t last_top = 0;       //the hump top of the last beat
+    float last_height = 0.0f;  //and its height
+    bool any = false;          //found a beat yet?
+    float usual_gap = 0.0f;    //the average gap between recent beats, in samples (0 = not known yet)
+    size_t skipped_top = 0;    //for search-back: the biggest hump skipped since the last beat
+    float skipped_height = 0.0f;
+
+    //step 4: go through the hump tops in time order
+    for (size_t c = width; c + width < signal.size(); ++c) {
+        //search-back: no beat for 1.66 × the usual gap means one was probably missed (a small beat
+        //among big ones). the biggest hump skipped since the last beat becomes a beat, if it's at
+        //least half the threshold
+        if (any && usual_gap > 0.0f && static_cast<float>(c - last_top) > 1.66f * usual_gap && skipped_height > 0.0f) {
+            float threshold = noise_level + 0.25f * (beat_level - noise_level);
+            if (skipped_height > 0.5f * threshold) {
+                found.push_back(r_peak(signal, skipped_top, width));
+                beat_level = 0.25f * skipped_height + 0.75f * beat_level;
+                usual_gap = 0.125f * static_cast<float>(skipped_top - last_top) + 0.875f * usual_gap;
+                last_top = skipped_top;
+                last_height = skipped_height;
+            }
+            skipped_height = 0.0f;  //either way, done with it
+        }
+
+        //a top: higher than the `width` samples before it, and at least as high as the `width` after
+        //(looking 0.15 s ahead of the top is why a beat is known a little after it happens)
+        if (energy[c] <= 0.0f)
+            continue;
+        bool top = true;
+        for (size_t k = 1; k <= width && top; ++k) {
+            if (energy[c - k] >= energy[c] || energy[c + k] > energy[c])
+                top = false;
+        }
+        if (!top)
+            continue;
+
+        float height = energy[c];
+        float threshold = noise_level + 0.25f * (beat_level - noise_level);
+        bool too_soon = any && c - last_top < refractory;
+        bool maybe_t_wave = any && c - last_top < t_wave && height < 0.5f * last_height;
+
+        if (height > threshold && !too_soon && !maybe_t_wave) {
+            found.push_back(r_peak(signal, c, width));
+            //the beat level moves 1/8 of the way towards this beat's height, the usual gap too
+            beat_level = 0.125f * height + 0.875f * beat_level;
+            if (any) {
+                float gap = static_cast<float>(c - last_top);
+                usual_gap = usual_gap == 0.0f ? gap : 0.125f * gap + 0.875f * usual_gap;
+            }
+            last_top = c;
+            last_height = height;
+            any = true;
+            skipped_height = 0.0f;
+        } else if (!too_soon) {
+            //not a beat: the noise level moves 1/8 of the way towards it
+            noise_level = 0.125f * height + 0.875f * noise_level;
+            //remember the biggest one since the last beat, for search-back (not T waves)
+            if (!maybe_t_wave && height > skipped_height) {
+                skipped_top = c;
+                skipped_height = height;
+            }
+        }
+    }
+    return found;
+}
+
+// walk through the doctors' beats and ours together, in time order
+BeatMatch match_beats(const std::vector<size_t>& found, const std::vector<Label>& labels, size_t tolerance) {
+    BeatMatch result{0, 0, 0};
+    size_t f = 0;  //the next found beat to look at
+    for (size_t b = 0; b < labels.size(); ++b) {
+        if (aami_class(labels[b].symbol) < 0)
+            continue;  //not a beat
+        size_t doctor = labels[b].sample;
+
+        //found beats too early for this doctor's beat (and so for every later one) are extra
+        while (f < found.size() && found[f] + tolerance < doctor) {
+            result.extra += 1;
+            f += 1;
+        }
+        //the next found beat, if it's close enough
+        if (f < found.size() && found[f] <= doctor + tolerance) {
+            result.matched += 1;
+            f += 1;
+        } else {
+            result.missed += 1;
+        }
+    }
+    result.extra += found.size() - f;  //found beats after the doctors' last one
+    return result;
 }
 
 }  // namespace nnf
